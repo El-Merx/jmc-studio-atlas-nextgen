@@ -1,5 +1,6 @@
 #include "atlas/graph/audio_graph.hpp"
 #include "atlas/core/wav_writer.hpp"
+#include "atlas/dsp/jmc_signal_fx.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,30 @@ size_t AudioGraph::addTrack(std::string name) {
     node.name = std::move(name);
     tracks_.push_back(std::move(node));
     return tracks_.size() - 1;
+}
+
+size_t AudioGraph::addBus(std::string name) {
+    BusNode b;
+    b.name = std::move(name);
+    buses_.push_back(std::move(b));
+    return buses_.size() - 1;
+}
+
+void AudioGraph::attachDefaultSignalFx(size_t trackIndex, bool initiallyBypassed) {
+    if (trackIndex >= tracks_.size()) return;
+    auto chain = dsp::createDefaultJmcSignalFxChain(initiallyBypassed);
+    auto& inserts = tracks_[trackIndex].inserts;
+    inserts.insert(inserts.end(), chain.begin(), chain.end());
+}
+
+bool AudioGraph::moveTrackInsert(size_t trackIndex, size_t fromIdx, size_t toIdx) {
+    if (trackIndex >= tracks_.size()) return false;
+    auto& ins = tracks_[trackIndex].inserts;
+    if (fromIdx >= ins.size() || toIdx >= ins.size() || fromIdx == toIdx) return false;
+    auto item = std::move(ins[fromIdx]);
+    ins.erase(ins.begin() + static_cast<std::ptrdiff_t>(fromIdx));
+    ins.insert(ins.begin() + static_cast<std::ptrdiff_t>(toIdx), std::move(item));
+    return true;
 }
 
 void AudioGraph::addMasterInsert(std::shared_ptr<dsp::IAudioProcessor> proc) {
@@ -71,16 +96,19 @@ void AudioGraph::prepare(SampleRate sampleRate, BufferSize maxBlockSize, uint32_
             t.instrument->prepare(sampleRate_, maxBlockSize_, 2);
         }
         for (auto& proc : t.inserts) {
-            if (proc) {
-                proc->prepare(sampleRate_, maxBlockSize_, 2);
-            }
+            if (proc) proc->prepare(sampleRate_, maxBlockSize_, 2);
+        }
+    }
+
+    for (auto& b : buses_) {
+        b.scratchBuffer.allocate(2, maxBlockSize);
+        for (auto& proc : b.inserts) {
+            if (proc) proc->prepare(sampleRate_, maxBlockSize_, 2);
         }
     }
 
     for (auto& proc : masterInserts_) {
-        if (proc) {
-            proc->prepare(sampleRate_, maxBlockSize_, 2);
-        }
+        if (proc) proc->prepare(sampleRate_, maxBlockSize_, 2);
     }
 
     recalculatePdc();
@@ -124,19 +152,18 @@ void AudioGraph::reset() noexcept {
     for (auto& t : tracks_) {
         t.pdcDelayLine.reset();
         t.scratchMidi.clear();
-        if (t.instrument) {
-            t.instrument->reset();
-        }
+        if (t.instrument) t.instrument->reset();
         for (auto& proc : t.inserts) {
-            if (proc) {
-                proc->reset();
-            }
+            if (proc) proc->reset();
+        }
+    }
+    for (auto& b : buses_) {
+        for (auto& proc : b.inserts) {
+            if (proc) proc->reset();
         }
     }
     for (auto& proc : masterInserts_) {
-        if (proc) {
-            proc->reset();
-        }
+        if (proc) proc->reset();
     }
 }
 
@@ -147,6 +174,9 @@ void AudioGraph::processBlock(SamplePos timelinePos,
                               core::RtTelemetry* telemetry,
                               const midi::MidiBuffer* liveMidiInput) noexcept {
     masterOut.clear(numFrames);
+    for (auto& b : buses_) {
+        b.scratchBuffer.clear(numFrames);
+    }
 
     bool anySolo = false;
     for (const auto& t : tracks_) {
@@ -166,15 +196,10 @@ void AudioGraph::processBlock(SamplePos timelinePos,
         // 1) Mix non-destructive recorded audio clips at timelinePos
         for (const auto& clip : t.clips) {
             const SamplePos clipLen = clip.lengthFrames();
-            if (clipLen <= 0 || clip.samples.empty()) {
-                continue;
-            }
+            if (clipLen <= 0 || clip.samples.empty()) continue;
             const SamplePos clipEnd = clip.timelineStart + clipLen;
             const SamplePos blockEnd = timelinePos + static_cast<SamplePos>(numFrames);
-
-            if (blockEnd <= clip.timelineStart || timelinePos >= clipEnd) {
-                continue;
-            }
+            if (blockEnd <= clip.timelineStart || timelinePos >= clipEnd) continue;
 
             const SamplePos overlapStart = std::max(timelinePos, clip.timelineStart);
             const SamplePos overlapEnd = std::min(blockEnd, clipEnd);
@@ -207,7 +232,7 @@ void AudioGraph::processBlock(SamplePos timelinePos,
             }
         }
 
-        // 3) Collect sample-accurate MIDI events (clips + live MIDI if armed/monitored) and run Virtual Instrument
+        // 3) MIDI sequencing + Virtual Instrument
         if (t.instrument && !t.instrument->isBypassed()) {
             t.scratchMidi.clear();
             for (const auto& mclip : t.midiClips) {
@@ -222,57 +247,117 @@ void AudioGraph::processBlock(SamplePos timelinePos,
             t.instrument->processWithMidi(t.scratchBuffer, t.scratchMidi, numFrames);
         }
 
-        // 4) Run track insert FX chain (respecting Low-Latency Tracking temporary bypass)
+        // 4) Track insert FX chain
         for (auto& proc : t.inserts) {
             if (proc && !isTemporarilyBypassedForTracking(*proc)) {
                 proc->process(t.scratchBuffer, numFrames);
             }
         }
 
-        // 5) Apply Plugin Delay Compensation (PDC)
+        // 5) Plugin Delay Compensation (PDC)
         t.pdcDelayLine.process(t.scratchBuffer, numFrames);
 
-        // 6) Check mute/solo gating before summing to Master
+        // 6) Mute/solo gating
         const bool audible = (!t.mute) && (!anySolo || t.solo);
         if (!audible) {
             continue;
         }
 
-        // 7) Apply track gain + constant-power pan and sum into Master bus
-        const float clampedPan = std::clamp(t.pan, -1.0f, 1.0f);
-        const float angle = (clampedPan + 1.0f) * kPiOver4;
-        const float gL = t.gainLinear * std::cos(angle) * kSqrt2;
-        const float gR = t.gainLinear * std::sin(angle) * kSqrt2;
+        // 7) Pre-fader sends -> Aux Buses
+        for (const auto& send : t.sends) {
+            if (send.preFader && send.targetBusIndex < buses_.size() && send.sendGainLinear > 0.0f) {
+                buses_[send.targetBusIndex].scratchBuffer.addFrom(t.scratchBuffer, numFrames, send.sendGainLinear);
+            }
+        }
 
+        // 8) Sample-accurate automated gain + pan -> Master & Post-fader sends
+        const bool hasVolAuto = !t.volumeAutomation.empty();
+        const bool hasPanAuto = !t.panAutomation.empty();
         float* mL = masterOut.channelData(0);
         float* mR = masterOut.channelData(1);
-        const float* sL = t.scratchBuffer.channelData(0);
-        const float* sR = t.scratchBuffer.channelData(1);
-        for (BufferSize i = 0; i < numFrames; ++i) {
-            mL[i] += sL[i] * gL;
-            mR[i] += sR[i] * gR;
+        float* sL = t.scratchBuffer.channelData(0);
+        float* sR = t.scratchBuffer.channelData(1);
+
+        if (!hasVolAuto && !hasPanAuto) {
+            const float clampedPan = std::clamp(t.pan, -1.0f, 1.0f);
+            const float angle = (clampedPan + 1.0f) * kPiOver4;
+            const float gL = t.gainLinear * std::cos(angle) * kSqrt2;
+            const float gR = t.gainLinear * std::sin(angle) * kSqrt2;
+            for (BufferSize i = 0; i < numFrames; ++i) {
+                sL[i] *= gL;
+                sR[i] *= gR;
+                mL[i] += sL[i];
+                mR[i] += sR[i];
+            }
+        } else {
+            for (BufferSize i = 0; i < numFrames; ++i) {
+                const SamplePos sampleT = timelinePos + static_cast<SamplePos>(i);
+                const float g = hasVolAuto ? t.volumeAutomation.evaluateAt(sampleT, t.gainLinear) : t.gainLinear;
+                const float p = std::clamp(hasPanAuto ? t.panAutomation.evaluateAt(sampleT, t.pan) : t.pan, -1.0f, 1.0f);
+                const float angle = (p + 1.0f) * kPiOver4;
+                sL[i] *= g * std::cos(angle) * kSqrt2;
+                sR[i] *= g * std::sin(angle) * kSqrt2;
+                mL[i] += sL[i];
+                mR[i] += sR[i];
+            }
+        }
+
+        // 9) Post-fader sends -> Aux Buses
+        for (const auto& send : t.sends) {
+            if (!send.preFader && send.targetBusIndex < buses_.size() && send.sendGainLinear > 0.0f) {
+                buses_[send.targetBusIndex].scratchBuffer.addFrom(t.scratchBuffer, numFrames, send.sendGainLinear);
+            }
         }
     }
 
-    // 8) Master insert chain
+    // 10) Process Aux/Submix Buses and sum into Master
+    for (auto& b : buses_) {
+        for (auto& proc : b.inserts) {
+            if (proc && !isTemporarilyBypassedForTracking(*proc)) {
+                proc->process(b.scratchBuffer, numFrames);
+            }
+        }
+        if (b.mute) continue;
+        const float clampedPan = std::clamp(b.pan, -1.0f, 1.0f);
+        const float angle = (clampedPan + 1.0f) * kPiOver4;
+        const float gL = b.gainLinear * std::cos(angle) * kSqrt2;
+        const float gR = b.gainLinear * std::sin(angle) * kSqrt2;
+        float* mL = masterOut.channelData(0);
+        float* mR = masterOut.channelData(1);
+        const float* bL = b.scratchBuffer.channelData(0);
+        const float* bR = b.scratchBuffer.channelData(1);
+        for (BufferSize i = 0; i < numFrames; ++i) {
+            mL[i] += bL[i] * gL;
+            mR[i] += bR[i] * gR;
+        }
+    }
+
+    // 11) Master insert chain
     for (auto& proc : masterInserts_) {
         if (proc && !isTemporarilyBypassedForTracking(*proc)) {
             proc->process(masterOut, numFrames);
         }
     }
 
-    // 9) Master fader
-    const float mGain = masterGain_.load(std::memory_order_acquire);
-    if (mGain != 1.0f) {
-        float* mL = masterOut.channelData(0);
-        float* mR = masterOut.channelData(1);
+    // 12) Master fader (with optional automation)
+    const float baseMGain = masterGain_.load(std::memory_order_acquire);
+    const bool hasMasterAuto = !masterVolumeAutomation_.empty();
+    float* mL = masterOut.channelData(0);
+    float* mR = masterOut.channelData(1);
+    if (hasMasterAuto) {
         for (BufferSize i = 0; i < numFrames; ++i) {
-            mL[i] *= mGain;
-            mR[i] *= mGain;
+            const float g = masterVolumeAutomation_.evaluateAt(timelinePos + static_cast<SamplePos>(i), baseMGain);
+            mL[i] *= g;
+            mR[i] *= g;
+        }
+    } else if (baseMGain != 1.0f) {
+        for (BufferSize i = 0; i < numFrames; ++i) {
+            mL[i] *= baseMGain;
+            mR[i] *= baseMGain;
         }
     }
 
-    // 10) RT telemetry (peaks + clipping detection)
+    // 13) RT telemetry (peaks + clipping detection)
     if (telemetry != nullptr) {
         uint64_t clipped = 0;
         const float pL = masterOut.peakAmplitude(0, numFrames, clipped);
@@ -283,7 +368,8 @@ void AudioGraph::processBlock(SamplePos timelinePos,
 
 dsp::AudioBuffer AudioGraph::renderOfflineToBuffer(SamplePos startPos,
                                                    SamplePos totalFrames,
-                                                   BufferSize blockSize) {
+                                                   BufferSize blockSize,
+                                                   SamplePos maxTailFrames) {
     const auto prevMode = qualityMode();
     const uint32_t prevThresh = lowLatencyThreshold_.load(std::memory_order_acquire);
     setQualityMode(ProcessingQualityMode::HighQualityMix, prevThresh);
@@ -292,29 +378,61 @@ dsp::AudioBuffer AudioGraph::renderOfflineToBuffer(SamplePos startPos,
         if (t.instrument) t.instrument->setProcessingMode(true);
         for (auto& p : t.inserts) if (p) p->setProcessingMode(true);
     }
+    for (auto& b : buses_) {
+        for (auto& p : b.inserts) if (p) p->setProcessingMode(true);
+    }
     for (auto& p : masterInserts_) if (p) p->setProcessingMode(true);
 
     prepare(sampleRate_, blockSize, maxPdcSamples_);
     reset();
 
-    dsp::AudioBuffer fullOut(2, static_cast<BufferSize>(totalFrames));
-    dsp::AudioBuffer blockOut(2, blockSize);
+    const SamplePos maxTotal = totalFrames + std::max<SamplePos>(0, maxTailFrames);
+    std::vector<float> outL;
+    std::vector<float> outR;
+    outL.reserve(static_cast<size_t>(maxTotal));
+    outR.reserve(static_cast<size_t>(maxTotal));
 
+    dsp::AudioBuffer blockOut(2, blockSize);
     SamplePos rendered = 0;
-    while (rendered < totalFrames) {
+    constexpr float kTailSilenceThreshold = 1.58489e-5f; // -96 dBFS
+    uint32_t consecutiveSilentBlocks = 0;
+
+    while (rendered < maxTotal) {
         const BufferSize thisBlock = static_cast<BufferSize>(
-            std::min<SamplePos>(blockSize, totalFrames - rendered));
+            std::min<SamplePos>(blockSize, maxTotal - rendered));
         processBlock(startPos + rendered, nullptr, blockOut, thisBlock, nullptr, nullptr);
 
-        for (ChannelCount c = 0; c < 2; ++c) {
-            std::copy_n(blockOut.channelData(c), thisBlock, fullOut.channelData(c) + rendered);
-        }
+        const float* l = blockOut.channelData(0);
+        const float* r = blockOut.channelData(1);
+        outL.insert(outL.end(), l, l + thisBlock);
+        outR.insert(outR.end(), r, r + thisBlock);
         rendered += thisBlock;
+
+        // If past main region and rendering effect tail, stop once decayed below -96 dBFS
+        if (rendered >= totalFrames && maxTailFrames > 0) {
+            uint64_t dummy = 0;
+            const float peak = std::max(blockOut.peakAmplitude(0, thisBlock, dummy),
+                                        blockOut.peakAmplitude(1, thisBlock, dummy));
+            if (peak < kTailSilenceThreshold) {
+                if (++consecutiveSilentBlocks >= 4) {
+                    break;
+                }
+            } else {
+                consecutiveSilentBlocks = 0;
+            }
+        }
     }
+
+    dsp::AudioBuffer fullOut(2, static_cast<BufferSize>(outL.size()));
+    std::copy(outL.begin(), outL.end(), fullOut.channelData(0));
+    std::copy(outR.begin(), outR.end(), fullOut.channelData(1));
 
     for (auto& t : tracks_) {
         if (t.instrument) t.instrument->setProcessingMode(false);
         for (auto& p : t.inserts) if (p) p->setProcessingMode(false);
+    }
+    for (auto& b : buses_) {
+        for (auto& p : b.inserts) if (p) p->setProcessingMode(false);
     }
     for (auto& p : masterInserts_) if (p) p->setProcessingMode(false);
     setQualityMode(prevMode, prevThresh);
@@ -325,19 +443,21 @@ dsp::AudioBuffer AudioGraph::renderOfflineToBuffer(SamplePos startPos,
 bool AudioGraph::renderOfflineToWav(const std::string& wavPath,
                                     SamplePos startPos,
                                     SamplePos totalFrames,
-                                    BufferSize blockSize) {
+                                    BufferSize blockSize,
+                                    SamplePos maxTailFrames) {
     core::WavWriter writer;
     if (!writer.open(wavPath, static_cast<uint32_t>(sampleRate_), 2)) {
         return false;
     }
 
-    const auto fullOut = renderOfflineToBuffer(startPos, totalFrames, blockSize);
+    const auto fullOut = renderOfflineToBuffer(startPos, totalFrames, blockSize, maxTailFrames);
+    const SamplePos actualFrames = static_cast<SamplePos>(fullOut.maxFrames());
     std::vector<float> interleaved(static_cast<size_t>(blockSize) * 2, 0.0f);
 
     SamplePos written = 0;
-    while (written < totalFrames) {
+    while (written < actualFrames) {
         const BufferSize n = static_cast<BufferSize>(
-            std::min<SamplePos>(blockSize, totalFrames - written));
+            std::min<SamplePos>(blockSize, actualFrames - written));
         const float* l = fullOut.channelData(0) + written;
         const float* r = fullOut.channelData(1) + written;
         for (BufferSize i = 0; i < n; ++i) {

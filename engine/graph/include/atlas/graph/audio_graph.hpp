@@ -5,6 +5,7 @@
 #include "atlas/dsp/audio_buffer.hpp"
 #include "atlas/dsp/delay_line.hpp"
 #include "atlas/dsp/processor.hpp"
+#include "atlas/graph/automation.hpp"
 #include "atlas/midi/midi_clip.hpp"
 #include "atlas/midi/midi_event.hpp"
 
@@ -40,6 +41,24 @@ struct AudioClip {
     }
 };
 
+struct SendRoute {
+    size_t targetBusIndex{0};
+    float sendGainLinear{0.5f};
+    bool preFader{false};
+};
+
+struct BusNode {
+    std::string name;
+    bool mute{false};
+    bool solo{false};
+    float gainLinear{1.0f};
+    float pan{0.0f};
+    std::vector<std::shared_ptr<dsp::IAudioProcessor>> inserts;
+
+    dsp::AudioBuffer scratchBuffer;
+    uint32_t reportedInsertLatency{0};
+};
+
 struct TrackNode {
     std::string name;
     bool mute{false};
@@ -54,10 +73,14 @@ struct TrackNode {
     float gainLinear{1.0f};
     float pan{0.0f};
 
+    AutomationLane volumeAutomation;
+    AutomationLane panAutomation;
+
     std::vector<AudioClip> clips;
     std::vector<midi::MidiClip> midiClips;
     std::shared_ptr<dsp::IAudioProcessor> instrument;
     std::vector<std::shared_ptr<dsp::IAudioProcessor>> inserts;
+    std::vector<SendRoute> sends;
 
     // Preallocated RT working state (never resized during processBlock)
     dsp::AudioBuffer scratchBuffer;
@@ -78,14 +101,25 @@ public:
     [[nodiscard]] const TrackNode& track(size_t index) const { return tracks_.at(index); }
     [[nodiscard]] size_t trackCount() const noexcept { return tracks_.size(); }
 
+    size_t addBus(std::string name);
+    BusNode& bus(size_t index) { return buses_.at(index); }
+    [[nodiscard]] const BusNode& bus(size_t index) const { return buses_.at(index); }
+    [[nodiscard]] size_t busCount() const noexcept { return buses_.size(); }
+
+    /// Attaches all 7 default JMC SIGNAL FX (initially bypassed) to `trackIndex`.
+    void attachDefaultSignalFx(size_t trackIndex, bool initiallyBypassed = true);
+    /// Reorders an insert effect inside a track's FX chain.
+    bool moveTrackInsert(size_t trackIndex, size_t fromIdx, size_t toIdx);
+
     void addMasterInsert(std::shared_ptr<dsp::IAudioProcessor> proc);
     void setMasterGainLinear(float gain) noexcept { masterGain_.store(gain, std::memory_order_release); }
+    AutomationLane& masterVolumeAutomation() noexcept { return masterVolumeAutomation_; }
+    [[nodiscard]] const AutomationLane& masterVolumeAutomation() const noexcept { return masterVolumeAutomation_; }
+
     void setBpm(double bpm) noexcept { bpm_.store(bpm > 10.0 ? bpm : 120.0, std::memory_order_release); }
     [[nodiscard]] double bpm() const noexcept { return bpm_.load(std::memory_order_acquire); }
 
     /// Section 4: Low-Latency Tracking mode vs High-Quality Mix mode.
-    /// Any plugin exceeding `lowLatencyThresholdSamples` is temporarily bypassed in Tracking mode
-    /// and reported via `lowLatencyBypassedPlugins()`.
     void setQualityMode(ProcessingQualityMode mode, uint32_t lowLatencyThresholdSamples = 144) noexcept;
     [[nodiscard]] ProcessingQualityMode qualityMode() const noexcept {
         return static_cast<ProcessingQualityMode>(qualityMode_.load(std::memory_order_acquire));
@@ -98,7 +132,7 @@ public:
     /// Recalculates per-track PDC compensation so all parallel tracks align sample-accurately at Master.
     void recalculatePdc() noexcept;
 
-    /// Resets all DSP states, instruments, and delay lines for deterministic playback/export from t=0.
+    /// Resets all DSP states, instruments, buses, and delay lines for deterministic playback/export from t=0.
     void reset() noexcept;
 
     [[nodiscard]] uint32_t totalGraphLatencySamples() const noexcept { return totalLatencySamples_; }
@@ -113,16 +147,18 @@ public:
                       const midi::MidiBuffer* liveMidiInput = nullptr) noexcept;
 
     /// Offline master render using the EXACT same processBlock() path in HighQualityMix mode.
-    /// Automatically renders all MIDI clips through their virtual instruments + all audio/FX/PDC.
+    /// Supports full/range export + optional effect tail extension (`maxTailFrames`).
     dsp::AudioBuffer renderOfflineToBuffer(SamplePos startPos,
                                            SamplePos totalFrames,
-                                           BufferSize blockSize = 256);
+                                           BufferSize blockSize = 256,
+                                           SamplePos maxTailFrames = 0);
 
     /// Offline master render directly to a 32-bit float WAV file.
     bool renderOfflineToWav(const std::string& wavPath,
                             SamplePos startPos,
                             SamplePos totalFrames,
-                            BufferSize blockSize = 256);
+                            BufferSize blockSize = 256,
+                            SamplePos maxTailFrames = 0);
 
 private:
     [[nodiscard]] bool isTemporarilyBypassedForTracking(const dsp::IAudioProcessor& proc) const noexcept;
@@ -133,7 +169,9 @@ private:
     uint32_t totalLatencySamples_{0};
 
     std::vector<TrackNode> tracks_;
+    std::vector<BusNode> buses_;
     std::vector<std::shared_ptr<dsp::IAudioProcessor>> masterInserts_;
+    AutomationLane masterVolumeAutomation_;
     std::atomic<float> masterGain_{1.0f};
     std::atomic<double> bpm_{120.0};
     std::atomic<uint32_t> qualityMode_{static_cast<uint32_t>(ProcessingQualityMode::HighQualityMix)};

@@ -77,11 +77,14 @@ target_link_libraries(atlas_midi PUBLIC atlas_core)
 atlas_apply_warnings(atlas_midi)
 
 # ---------------------------------------------------------------------------
-# 3. atlas_dsp (AudioBuffer, PDC DelayLine, IAudioProcessor, Native DSP)
+# 3. atlas_dsp (AudioBuffer, PDC DelayLine, IAudioProcessor, 7 JMC SIGNAL FX)
 # ---------------------------------------------------------------------------
-add_library(atlas_dsp INTERFACE)
-target_include_directories(atlas_dsp INTERFACE engine/dsp/include)
-target_link_libraries(atlas_dsp INTERFACE atlas_core atlas_midi)
+add_library(atlas_dsp STATIC
+    engine/dsp/src/jmc_signal_fx.cpp
+)
+target_include_directories(atlas_dsp PUBLIC engine/dsp/include)
+target_link_libraries(atlas_dsp PUBLIC atlas_core atlas_midi)
+atlas_apply_warnings(atlas_dsp)
 
 # ---------------------------------------------------------------------------
 # 4. atlas_vst3 (Steinberg VST3 SDK 3.8+ MIT Host & Out-of-Process Plugin Registry)
@@ -109,7 +112,17 @@ target_link_libraries(atlas_graph PUBLIC atlas_core atlas_dsp atlas_midi)
 atlas_apply_warnings(atlas_graph)
 
 # ---------------------------------------------------------------------------
-# 6. atlas_audio (IAudioBackend, LoopbackSim, LoopbackMeasurer, WASAPI, ASIO)
+# 6. atlas_project (Crash-Safe Atomic Project Persistence & Recovery)
+# ---------------------------------------------------------------------------
+add_library(atlas_project STATIC
+    engine/project/src/project_serializer.cpp
+)
+target_include_directories(atlas_project PUBLIC engine/project/include)
+target_link_libraries(atlas_project PUBLIC atlas_graph atlas_dsp atlas_midi atlas_core)
+atlas_apply_warnings(atlas_project)
+
+# ---------------------------------------------------------------------------
+# 7. atlas_audio (IAudioBackend, LoopbackSim, LoopbackMeasurer, WASAPI, ASIO)
 # ---------------------------------------------------------------------------
 add_library(atlas_audio STATIC
     engine/audio/src/loopback_sim_backend.cpp
@@ -133,7 +146,7 @@ endif()
 atlas_apply_warnings(atlas_audio)
 
 # ---------------------------------------------------------------------------
-# 7. Executables: Stage 1 Diagnostic CLI & Out-of-Process VST3 Scanner
+# 8. Executables: Stage 1 Diagnostic CLI & Out-of-Process VST3 Scanner
 # ---------------------------------------------------------------------------
 add_executable(atlas_stage1_probe
     apps/atlas-stage1-cli/main.cpp
@@ -154,7 +167,7 @@ target_link_libraries(atlas_plugin_scanner PRIVATE atlas_vst3)
 atlas_apply_warnings(atlas_plugin_scanner)
 
 # ---------------------------------------------------------------------------
-# 8. Cumulative Automated Tests (Stage 0 + Stage 1 + Stage 2)
+# 9. Cumulative Automated Tests (Stage 0 + Stage 1 + Stage 2 + Stage 3)
 # ---------------------------------------------------------------------------
 if (ATLAS_BUILD_TESTS)
     enable_testing()
@@ -173,11 +186,14 @@ if (ATLAS_BUILD_TESTS)
         test_midi_smf_roundtrip
         test_midi_vsti_and_offline_parity
         test_vst3_host_and_scanner
+        test_jmc_signal_fx_chain
+        test_mixer_buses_sends_automation_export
+        test_project_save_load_recovery
     )
 
     foreach(t ${ATLAS_TEST_TARGETS})
         add_executable(${t} tests/${t}.cpp)
-        target_link_libraries(${t} PRIVATE atlas_audio atlas_graph atlas_vst3 atlas_midi atlas_core atlas_dsp)
+        target_link_libraries(${t} PRIVATE atlas_project atlas_audio atlas_graph atlas_vst3 atlas_midi atlas_core atlas_dsp)
         atlas_apply_warnings(${t})
         add_test(NAME ${t} COMMAND ${t})
     endforeach()

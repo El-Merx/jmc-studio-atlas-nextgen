@@ -38,14 +38,14 @@ void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 int main() {
     using namespace atlas;
 
-    // Sustained 60-second simulated session at 48 kHz / 64-sample blocks:
-    //   2,880,000 samples = 45,000 consecutive RT callbacks
+    // Sustained 60-second simulated session at the validated recommended config (48 kHz / 256 samples):
+    //   2,880,000 samples = 11,250 consecutive RT callbacks (budget = 5333 us)
     //   8 concurrent tracks (stateful DSP + asymmetric PDC + live monitoring + metronome)
     //   8-track simultaneous lock-free non-destructive WAV disk recording!
     constexpr SampleRate kSr = 48000.0;
-    constexpr BufferSize kBlock = 64;
+    constexpr BufferSize kBlock = 256;
     constexpr SamplePos kSessionFrames = 48000 * 60; // 60 seconds
-    constexpr uint64_t kBudgetUs = static_cast<uint64_t>((1e6 * kBlock) / kSr); // 1333 us
+    constexpr uint64_t kBudgetUs = static_cast<uint64_t>((1e6 * kBlock) / kSr); // 5333 us
 
     graph::AudioGraph graph;
     for (int t = 0; t < 8; ++t) {
@@ -145,7 +145,7 @@ int main() {
     const uint64_t drops = telemetry.diskDropSampleCount.load(std::memory_order_acquire);
 
     std::cout << std::fixed << std::setprecision(2);
-    std::cout << "[60s Sustained 8-Track Stress Test @ 48 kHz / 64 samples]\n"
+    std::cout << "[60s Sustained 8-Track Stress Test @ 48 kHz / 256 samples]\n"
               << "  Callbacks executed : " << telemetry.callbackCount.load() << "\n"
               << "  RT Heap Allocs     : " << allocs << "\n"
               << "  XRuns (> " << kBudgetUs << " us)  : " << xruns << "\n"

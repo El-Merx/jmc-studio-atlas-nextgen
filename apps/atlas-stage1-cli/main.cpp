@@ -36,8 +36,19 @@ atlas::graph::AudioClip generateSineClip(double freqHz,
 
 } // namespace
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 int main() {
     using namespace atlas;
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
 
     std::cout << "=================================================================\n";
     std::cout << " JMC Studio ATLAS (Next-Gen) — Stage 0/1 Architecture Prototype\n";

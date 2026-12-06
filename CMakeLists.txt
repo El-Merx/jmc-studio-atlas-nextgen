@@ -15,7 +15,7 @@ set(ATLAS_ASIO_SDK_DIR "" CACHE PATH "Optional path to Steinberg ASIO SDK root d
 
 function(atlas_apply_warnings target_name)
     if (MSVC)
-        target_compile_options(${target_name} PRIVATE /W4 /permissive-)
+        target_compile_options(${target_name} PRIVATE /W4 /permissive- /utf-8)
     else()
         target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
@@ -114,6 +114,8 @@ if (ATLAS_BUILD_TESTS)
         test_metronome_tap_tempo
         test_multitrack_overdub_compensation
         test_sustained_stress_stability
+        test_channel_isolation_and_wav_parity
+        test_device_recovery_and_reopen
     )
 
     foreach(t ${ATLAS_TEST_TARGETS})

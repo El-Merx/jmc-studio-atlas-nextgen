@@ -31,6 +31,13 @@ struct AudioDeviceInfo {
     bool isDefault{false};
 };
 
+/// Recommended buffer sizes based on physical Behringer UMC1820 validation @ 48 kHz:
+/// - 256 samples: recommended initial default (0 XRuns, low latency)
+/// - 512 samples: recommended alternative for heavy mixing & plugin chains
+/// Manual selection of any driver-supported buffer size remains fully supported.
+inline constexpr BufferSize kRecommendedDefaultBufferSize = 256;
+inline constexpr BufferSize kRecommendedHeavyMixBufferSize = 512;
+
 struct AudioStreamConfig {
     /// Unified device ID (ASIO / LoopbackSim) or fallback when input/output IDs are empty.
     std::string deviceId;
@@ -39,7 +46,7 @@ struct AudioStreamConfig {
     std::string outputDeviceId;
 
     SampleRate sampleRate{48000.0};
-    BufferSize bufferSize{128};
+    BufferSize bufferSize{kRecommendedDefaultBufferSize};
 
     /// Used when selectedInputChannels / selectedOutputChannels are empty (0..N-1).
     ChannelCount inputChannels{2};

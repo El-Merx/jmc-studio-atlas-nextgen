@@ -15,6 +15,17 @@
 | **nlohmann/json** | Serialización de proyectos y presets | **MIT** | \$0 | https://github.com/nlohmann/json | Incluir aviso de copyright MIT. | Etapa 2 / 3 |
 | **Inno Setup** | Instalador `Setup.exe` Windows x64 | **Inno Setup License** (permisiva comercial gratuita) | \$0 | https://jrsoftware.org/files/is/license.txt | Ninguna restricción comercial. | Etapa 6 |
 
+## Verificación Oficial de Compatibilidad y Licencias de Steinberg ASIO
+
+Verificado directamente contra la documentación oficial de Steinberg (2026-12-06):
+- **Variante Propietaria (SELECCIONADA para distribución comercial cerrada):** `https://www.steinberg.net/developers/prorietary-sdk/`
+  - Costo: **\$0**, sin royalties ni cuotas recurrentes.
+  - Permite distribución comercial de código cerrado siempre que, **antes de cualquier distribución pública o comercial**, JMC Studio firme y envíe el *Steinberg ASIO Licensing Agreement*.
+  - El repositorio público `El-Merx/jmc-studio-atlas-nextgen` **no redistribuye archivos del ASIO SDK de Steinberg**. Para compilación comercial oficial se soporta `-DATLAS_ASIO_SDK_DIR=<ruta_sdk>`; para desarrollo y diagnóstico en Windows x64 se utiliza la interfaz binaria COM (`asio_com_abi.hpp`) contra los drivers ASIO ya instalados por el fabricante de hardware (ej. Behringer UMC1820).
+  - Uso de marca/logotipo `"ASIO"`: opcional; si se muestra, debe seguir las guías oficiales de marca de Steinberg y nunca formar parte del nombre del producto o empresa.
+- **Variante Open Source GPLv3 (DESCARTADA):** `https://www.steinberg.net/developers/asiosdk-open/`
+  - Requiere liberar todo el código fuente del producto bajo GPLv3, lo cual es incompatible con distribución comercial de código cerrado.
+
 ## Tecnologías Descartadas
 - **JUCE 8:** Requiere suscripción (\$40–\$175/mes) o licencia perpetua (\$800–\$3,500) para software comercial cerrado con ingresos > \$20,000 USD/año.
 - **Tracktion Engine:** Requiere licencia comercial adicional además de JUCE.

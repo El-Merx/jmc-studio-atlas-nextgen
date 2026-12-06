@@ -41,6 +41,8 @@ int main(int argc, char** argv) {
     const std::string binPath = atlas::vst3::Vst3PluginInstance::resolveModuleBinaryPath(bundlePath);
 
 #ifdef _WIN32
+    // Prevent Windows from showing blocking modal "Bad Image" / missing DLL dialogs on corrupt VST3 files
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     int wlen = MultiByteToWideChar(CP_UTF8, 0, binPath.c_str(), -1, nullptr, 0);
     std::wstring wpath(static_cast<size_t>(wlen > 0 ? wlen : 0), L'\0');
     if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, binPath.c_str(), -1, wpath.data(), wlen);

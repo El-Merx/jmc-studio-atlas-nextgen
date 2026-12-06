@@ -387,6 +387,7 @@ bool Vst3PluginInstance::load(const std::string& bundlePath, const std::string& 
     const std::string binPath = resolveModuleBinaryPath(bundlePath);
 
 #ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     int wlen = MultiByteToWideChar(CP_UTF8, 0, binPath.c_str(), -1, nullptr, 0);
     std::wstring wpath(static_cast<size_t>(std::max(0, wlen)), L'\0');
     if (wlen > 0) {

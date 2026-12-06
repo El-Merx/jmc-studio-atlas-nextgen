@@ -5,12 +5,16 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <initguid.h>
+#include <combaseapi.h>
+#include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <avrt.h>
-#include <combaseapi.h>
 #include <functiondiscoverykeys_devpkey.h>
-#include <mmdeviceapi.h>
-#include <windows.h>
 #endif
 
 #include <algorithm>

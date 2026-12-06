@@ -19,8 +19,11 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <unknwn.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <unknwn.h>
 #include <cstdint>
 
 #pragma pack(push, 4)

@@ -30,6 +30,7 @@ FetchContent_Declare(
     GIT_REPOSITORY https://github.com/steinbergmedia/vst3_pluginterfaces.git
     GIT_TAG v3.8.1_build_84
     GIT_SHALLOW TRUE
+    SOURCE_DIR "${CMAKE_BINARY_DIR}/vst3_inc/pluginterfaces"
 )
 FetchContent_MakeAvailable(vst3_pluginterfaces)
 
@@ -39,15 +40,6 @@ add_library(atlas_vst3_pluginterfaces STATIC
     ${vst3_pluginterfaces_SOURCE_DIR}/base/ustring.cpp
     ${vst3_pluginterfaces_SOURCE_DIR}/base/conststringtable.cpp
 )
-target_include_directories(atlas_vst3_pluginterfaces PUBLIC
-    ${vst3_pluginterfaces_SOURCE_DIR}/..
-    ${vst3_pluginterfaces_SOURCE_DIR}
-)
-# Create a clean header alias so #include "pluginterfaces/..." always resolves
-file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/vst3_inc")
-if (NOT EXISTS "${CMAKE_BINARY_DIR}/vst3_inc/pluginterfaces")
-    file(CREATE_LINK "${vst3_pluginterfaces_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/vst3_inc/pluginterfaces" SYMBOLIC COPY_ON_ERROR)
-endif()
 target_include_directories(atlas_vst3_pluginterfaces PUBLIC "${CMAKE_BINARY_DIR}/vst3_inc")
 
 # ---------------------------------------------------------------------------

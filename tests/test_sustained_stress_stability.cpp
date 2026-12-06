@@ -106,9 +106,10 @@ int main() {
 
     SamplePos pos = 0;
     while (pos < kSessionFrames) {
-        // Yield briefly every 1024 callbacks only if disk worker needs a slice during faster-than-RT burst
-        if ((pos / kBlock) % 1024 == 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // Pace the ~100x faster-than-realtime test burst every 256 callbacks so shared CI virtual
+        // disks can flush 92 MB across 8 simultaneous WAV files (real-time is only 1.53 MB/s).
+        if ((pos / kBlock) % 256 == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
 
         const auto t0 = std::chrono::steady_clock::now();

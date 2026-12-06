@@ -1,0 +1,27 @@
+JMC Studio ATLAS (Next-Gen) — Third-Party License & Compliance Notices
+======================================================================
+
+1. Steinberg VST 3 Plug-In Interfaces (v3.8.1) — MIT License
+   Copyright (c) 2025 Steinberg Media Technologies GmbH. All rights reserved.
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+2. Qt 6 Framework — GNU Lesser General Public License v3.0 (LGPLv3)
+   This application dynamically links to Qt 6 shared libraries (DLLs).
+   Users may replace the Qt 6 DLLs with compatible versions in accordance with
+   LGPLv3. Official Qt source code: https://download.qt.io/official_releases/qt/
+
+3. FFmpeg (External/Optional LGPL Build) — GNU Lesser General Public License v2.1+
+   When used for MP4 export, JMC Studio ATLAS invokes LGPL-compliant FFmpeg
+   builds (without GPL/nonfree components). Source: https://ffmpeg.org/download.html
+
+4. Steinberg ASIO Technology
+   ASIO is a trademark and software of Steinberg Media Technologies GmbH.
+   Commercial public distribution requires execution of Steinberg's free
+   ASIO Licensing Agreement (https://www.steinberg.net/developers/prorietary-sdk/).

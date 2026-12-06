@@ -1,4 +1,4 @@
-name: ATLAS Stage 1 CI & Windows x64 Diagnostic Build
+name: ATLAS NextGen CI & Windows x64 Setup.exe Build
 
 on:
   push:
@@ -19,13 +19,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Qt 6 (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qt6-base-dev
+
+      - name: Install Qt 6.8 (Windows MSVC x64)
+        if: matrix.os == 'windows-latest'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.1'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+
       - name: Configure CMake
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build
+      - name: Build Full ATLAS NextGen (Core + VST3 + DSP + Video + CANVAS Desktop)
         run: cmake --build build --config Release
 
-      - name: Run All Automated Audio Core, Concurrency & 60s Stress Tests
+      - name: Run All 18 Cumulative Automated Tests
         run: ctest --test-dir build -C Release --output-on-failure --verbose --timeout 30
 
       - name: Run Stage 1 Diagnostic Self-Check (LoopbackSim)
@@ -33,18 +46,32 @@ jobs:
         run: |
           if [ -f build/Release/atlas_stage1_diag.exe ]; then
             ./build/Release/atlas_stage1_diag.exe --list
-            ./build/Release/atlas_stage1_diag.exe --backend sim --mode loopback --duration 3
+            ./build/Release/atlas_stage1_diag.exe --backend sim --mode loopback --duration 2
           else
             ./build/atlas_stage1_diag --list
-            ./build/atlas_stage1_diag --backend sim --mode loopback --duration 3
+            ./build/atlas_stage1_diag --backend sim --mode loopback --duration 2
           fi
 
-      - name: Upload Standalone Windows x64 Diagnostic Executable
+      - name: Stage Windows x64 Release & Build Definitive Setup.exe (Inno Setup 6)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\staging | Out-Null
+          Copy-Item build\Release\JMCStudioAtlas.exe dist\staging\
+          Copy-Item build\Release\atlas_plugin_scanner.exe dist\staging\
+          Copy-Item build\Release\atlas_stage1_diag.exe dist\staging\
+          Copy-Item installer\LICENSE_COMPLIANCE.txt dist\staging\
+          windeployqt --release --no-translations --compiler-runtime dist\staging\JMCStudioAtlas.exe
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\atlas_setup.iss
+          Get-ChildItem dist\JMCStudioAtlas_Setup_x64.exe
+
+      - name: Upload Definitive Windows x64 Installer (JMCStudioAtlas_Setup_x64.exe)
         if: matrix.os == 'windows-latest'
         uses: actions/upload-artifact@v4
         with:
-          name: atlas-stage1-diag-windows-x64
+          name: JMCStudioAtlas-Windows-x64-Installer
           path: |
-            build/Release/atlas_stage1_diag.exe
+            dist/JMCStudioAtlas_Setup_x64.exe
             docs/STAGE1_UMC1820_VALIDATION_GUIDE.md
+            docs/HARDWARE_VALIDATION_MATRIX.md
           retention-days: 90

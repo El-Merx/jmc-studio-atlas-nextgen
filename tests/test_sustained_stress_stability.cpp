@@ -71,8 +71,8 @@ int main() {
     metro.setEnabled(true);
     metro.setGain(0.3f);
 
-    // 8-track concurrent lock-free disk recorder (generous 2-second ring per track for high-speed burst stress)
-    core::MultitrackRecorder recorder(48000 * 2);
+    // 8-track concurrent lock-free disk recorder (6-second ring per track for ~100x faster-than-RT CI bursts)
+    core::MultitrackRecorder recorder(48000 * 6);
     std::vector<core::ArmedTrackSpec> armed;
     for (ChannelCount ch = 0; ch < 8; ++ch) {
         core::ArmedTrackSpec spec;

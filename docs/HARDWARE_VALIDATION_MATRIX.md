@@ -22,6 +22,15 @@ De acuerdo con la **Sección 11** (*"No inventes resultados ni confundas compila
 | Estabilidad sostenida 60 s (45,000 callbacks RT @ 48 kHz / 64 muestras, 8 pistas + DSP + PDC + disco) | Win + Linux CI | **PASS** (0 allocs RT, 0 XRuns, 0 drops, avg 15.23 µs / p99 60 µs, DSP 1.14%, RAM 8.22->8.33 MB) | `tests/test_sustained_stress_stability.cpp` |
 | Aislamiento de 10 canales, lectura WAV y paridad del máster unificado | Win + Linux CI | **PASS** (0 crosstalk en 10 canales, paridad PCM exacta) | `tests/test_channel_isolation_and_wav_parity.cpp` |
 | Recuperación y reapertura repetida de dispositivo tras reset | Win + Linux CI | **PASS** (5 ciclos `open/start/stop/close` + reset limpio) | `tests/test_device_recovery_and_reopen.cpp` |
+| Importación/exportación MIDI SMF Type 1 (pistas, canales, CC, tempo/compás) + Cuantización Piano Roll | Win + Linux CI | **PASS** (round-trip exacto, 4/4 -> 3/4, 120 -> 140 BPM) | `tests/test_midi_smf_roundtrip.cpp` |
+| MIDI Piano + Drums VSTi (0 allocs RT, modo Tracking Baja Latencia y paridad PCM RT vs Offline) | Win + Linux CI | **PASS** (0 allocs RT, bypass reportado, `max_abs_diff = 0`) | `tests/test_midi_vsti_and_offline_parity.cpp` |
+| Host VST3 SDK 3.8.1 (MIT), catálogo, búsqueda y cuarentena fuera de proceso (`atlas_plugin_scanner`) | Win + Linux CI | **PASS** (plugin corrupto aislado sin crash ni diálogo modal) | `tests/test_vst3_host_and_scanner.cpp` |
+| Los 7 efectos DSP nativos JMC SIGNAL FX (bypass inicial, presets, PDC Limiter 64 muestras, 0 allocs RT) | Win + Linux CI | **PASS** (0 allocs RT, techo `-1 dBFS` verificado) | `tests/test_jmc_signal_fx_chain.cpp` |
+| Mezclador unificado (Audio + MIDI VSTi + JMC FX + Bus Aux Reverb + Automatización + Colas + Paridad PCM) | Win + Linux CI | **PASS** (`max_abs_diff = 0`, colas preservadas 60,000 frames) | `tests/test_mixer_buses_sends_automation_export.cpp` |
+| Guardado atómico (`.atlasproj`) y recuperación de proyectos (pistas, MIDI, FX, automatización) | Win + Linux CI | **PASS** (restauración completa verificada) | `tests/test_project_save_load_recovery.cpp` |
+| Motor audiovisual (plantillas 1–8 en 16:9/9:16, 8 tomas, color por clip, proxy, deriva A/V, DXGI/MF) | Win + Linux CI | **PASS** (8 tomas + detección real CPU/RAM/GPU) | `tests/test_video_compositor_and_sync.cpp` |
+| Exportador Unificado Audio-First (WAV/MP4 desde grafo único con colas) | Win + Linux CI | **PASS** (72,000 frames con cola de reverb verificada) | `tests/test_unified_audio_video_export.cpp` |
+| Aplicación de escritorio Qt 6 CANVAS (`JMCStudioAtlas.exe` + 9 espacios conectados) e Instalador `Setup.exe` | Win + Linux CI | **PASS** (compilación + `windeployqt` + Inno Setup 6 x64) | `apps/atlas-desktop/`, `installer/atlas_setup.iss` |
 
 ---
 

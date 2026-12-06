@@ -96,6 +96,15 @@ class AudioGraph {
 public:
     static constexpr uint32_t kDefaultMaxPdcSamples = 32768;
 
+    void clear() {
+        tracks_.clear();
+        buses_.clear();
+        masterInserts_.clear();
+        masterVolumeAutomation_.clear();
+        masterGain_.store(1.0f, std::memory_order_release);
+        totalLatencySamples_ = 0;
+    }
+
     size_t addTrack(std::string name);
     TrackNode& track(size_t index) { return tracks_.at(index); }
     [[nodiscard]] const TrackNode& track(size_t index) const { return tracks_.at(index); }

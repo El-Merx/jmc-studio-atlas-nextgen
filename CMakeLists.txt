@@ -1,17 +1,22 @@
 cmake_minimum_required(VERSION 3.20)
-project(JMCStudioAtlasNextGen VERSION 0.3.0 LANGUAGES CXX)
+project(JMCStudioAtlasNextGen VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Use static CRT (/MT) on Windows Release so diagnostic executables are standalone
-if (MSVC)
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-endif()
-
+option(ATLAS_BUILD_DESKTOP "Build JMCStudioAtlas Qt 6 CANVAS desktop application if Qt6 is found" ON)
 option(ATLAS_BUILD_TESTS "Build automated unit, stability, and architecture verification tests" ON)
 set(ATLAS_ASIO_SDK_DIR "" CACHE PATH "Optional path to Steinberg ASIO SDK root directory (Windows)")
+
+if (ATLAS_BUILD_DESKTOP)
+    find_package(Qt6 COMPONENTS Widgets QUIET)
+endif()
+
+# Use static CRT (/MT) only when building standalone CLI tools without Qt6 DLLs
+if (MSVC AND NOT Qt6_FOUND)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 function(atlas_apply_warnings target_name)
     if (MSVC)
@@ -180,6 +185,31 @@ add_executable(atlas_plugin_scanner
 )
 target_link_libraries(atlas_plugin_scanner PRIVATE atlas_vst3)
 atlas_apply_warnings(atlas_plugin_scanner)
+
+if (Qt6_FOUND)
+    add_executable(JMCStudioAtlas
+        apps/atlas-desktop/src/main.cpp
+        apps/atlas-desktop/src/AtlasSessionController.cpp
+        apps/atlas-desktop/src/AtlasMainWindow.cpp
+        apps/atlas-desktop/src/AtlasMainWindow.hpp
+    )
+    set_target_properties(JMCStudioAtlas PROPERTIES
+        AUTOMOC ON
+        WIN32_EXECUTABLE ON
+    )
+    target_link_libraries(JMCStudioAtlas PRIVATE
+        Qt6::Widgets
+        atlas_video
+        atlas_project
+        atlas_audio
+        atlas_graph
+        atlas_vst3
+        atlas_midi
+        atlas_core
+        atlas_dsp
+    )
+    atlas_apply_warnings(JMCStudioAtlas)
+endif()
 
 # ---------------------------------------------------------------------------
 # 9. Cumulative Automated Tests (Stages 0 + 1 + 2 + 3 + 4)

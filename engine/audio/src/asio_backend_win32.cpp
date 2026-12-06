@@ -187,6 +187,16 @@ struct AsioBackend::Impl {
         if (!callback || !driver) {
             return;
         }
+#ifdef _WIN32
+        // Register third-party ASIO driver thread once with Windows MMCSS "Pro Audio"
+        // to reduce OS scheduler / DPC preemption spikes (~3.2 ms observed in physical tests).
+        thread_local bool mmcssRegistered = false;
+        if (!mmcssRegistered) {
+            DWORD taskIdx = 0;
+            AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
+            mmcssRegistered = true;
+        }
+#endif
         const BufferSize n = config.bufferSize;
 
         // 1) Convert hardware input buffers -> planar float

@@ -23,6 +23,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <avrt.h>
 #include <unknwn.h>
 #include <cstdint>
 

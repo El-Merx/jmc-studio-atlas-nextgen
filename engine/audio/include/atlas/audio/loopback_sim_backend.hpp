@@ -1,0 +1,56 @@
+#pragma once
+
+#include "atlas/audio/audio_backend.hpp"
+#include "atlas/dsp/delay_line.hpp"
+
+#include <atomic>
+#include <thread>
+
+namespace atlas::audio {
+
+/// Portable loopback simulation backend.
+/// Simulates a hardware audio interface with configurable driver input/output latency
+/// and a physical loopback cable (Output -> Delayed Input), usable in both
+/// stepped deterministic mode (for CI tests) and timed real-time thread mode.
+class LoopbackSimBackend final : public IAudioBackend {
+public:
+    LoopbackSimBackend(uint32_t simulatedDriverInSamples = 64,
+                       uint32_t simulatedDriverOutSamples = 64,
+                       bool hardwareLoopbackCable = true);
+    ~LoopbackSimBackend() override;
+
+    [[nodiscard]] BackendType type() const noexcept override { return BackendType::LoopbackSim; }
+    [[nodiscard]] std::string backendName() const override { return "LoopbackSim (Portable Verification)"; }
+
+    [[nodiscard]] std::vector<AudioDeviceInfo> enumerateDevices() override;
+
+    bool open(const AudioStreamConfig& config, AudioCallback callback) override;
+    bool start() override;
+    void stop() override;
+    void close() override;
+
+    [[nodiscard]] bool isRunning() const noexcept override { return running_.load(std::memory_order_acquire); }
+    [[nodiscard]] LatencyBreakdown latencyBreakdown(uint32_t pluginPdcSamples = 0) const noexcept override;
+
+    /// Deterministic single-block pump (for automated tests without wall-clock jitter).
+    void pumpOneBlockDeterministic();
+
+private:
+    void audioThreadMain();
+
+    uint32_t simDriverInSamples_{64};
+    uint32_t simDriverOutSamples_{64};
+    bool hardwareLoopbackCable_{true};
+
+    AudioStreamConfig config_{};
+    AudioCallback callback_;
+    dsp::AudioBuffer inputBuf_;
+    dsp::AudioBuffer outputBuf_;
+    dsp::DelayLine loopbackDelay_;
+
+    std::atomic<bool> opened_{false};
+    std::atomic<bool> running_{false};
+    std::thread worker_;
+};
+
+} // namespace atlas::audio

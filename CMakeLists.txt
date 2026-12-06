@@ -1,0 +1,101 @@
+cmake_minimum_required(VERSION 3.20)
+project(JMCStudioAtlasNextGen VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(ATLAS_BUILD_TESTS "Build automated unit and architecture verification tests" ON)
+set(ATLAS_ASIO_SDK_DIR "" CACHE PATH "Optional path to Steinberg ASIO SDK root directory (Windows)")
+
+function(atlas_apply_warnings target_name)
+    if (MSVC)
+        target_compile_options(${target_name} PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endfunction()
+
+# ---------------------------------------------------------------------------
+# 1. atlas_core (Clock, Lock-Free SPSC, Telemetry, WAV Writer, Disk Recorder)
+# ---------------------------------------------------------------------------
+add_library(atlas_core STATIC
+    engine/core/src/wav_writer.cpp
+    engine/core/src/disk_recorder.cpp
+)
+target_include_directories(atlas_core PUBLIC engine/core/include)
+find_package(Threads REQUIRED)
+target_link_libraries(atlas_core PUBLIC Threads::Threads)
+atlas_apply_warnings(atlas_core)
+
+# ---------------------------------------------------------------------------
+# 2. atlas_dsp (AudioBuffer, PDC DelayLine, IAudioProcessor, Native DSP)
+# ---------------------------------------------------------------------------
+add_library(atlas_dsp INTERFACE)
+target_include_directories(atlas_dsp INTERFACE engine/dsp/include)
+target_link_libraries(atlas_dsp INTERFACE atlas_core)
+
+# ---------------------------------------------------------------------------
+# 3. atlas_graph (Unified Audio Processing Graph: RT + Offline Master Export)
+# ---------------------------------------------------------------------------
+add_library(atlas_graph STATIC
+    engine/graph/src/audio_graph.cpp
+)
+target_include_directories(atlas_graph PUBLIC engine/graph/include)
+target_link_libraries(atlas_graph PUBLIC atlas_core atlas_dsp)
+atlas_apply_warnings(atlas_graph)
+
+# ---------------------------------------------------------------------------
+# 4. atlas_audio (IAudioBackend, LoopbackSim, LoopbackMeasurer, WASAPI, ASIO)
+# ---------------------------------------------------------------------------
+add_library(atlas_audio STATIC
+    engine/audio/src/loopback_sim_backend.cpp
+    engine/audio/src/loopback_measurer.cpp
+    engine/audio/src/wasapi_backend_win32.cpp
+    engine/audio/src/asio_backend_win32.cpp
+)
+target_include_directories(atlas_audio PUBLIC engine/audio/include)
+target_link_libraries(atlas_audio PUBLIC atlas_core atlas_dsp)
+if (WIN32)
+    target_link_libraries(atlas_audio PRIVATE ole32 avrt mmdevapi)
+    if (ATLAS_ASIO_SDK_DIR AND EXISTS "${ATLAS_ASIO_SDK_DIR}/common/asio.h")
+        target_compile_definitions(atlas_audio PRIVATE ATLAS_ENABLE_ASIO=1)
+        target_include_directories(atlas_audio PRIVATE
+            "${ATLAS_ASIO_SDK_DIR}/common"
+            "${ATLAS_ASIO_SDK_DIR}/host"
+            "${ATLAS_ASIO_SDK_DIR}/host/pc"
+        )
+    endif()
+endif()
+atlas_apply_warnings(atlas_audio)
+
+# ---------------------------------------------------------------------------
+# 5. Stage 0/1 Functional Prototype CLI
+# ---------------------------------------------------------------------------
+add_executable(atlas_stage1_probe
+    apps/atlas-stage1-cli/main.cpp
+)
+target_link_libraries(atlas_stage1_probe PRIVATE atlas_audio atlas_graph atlas_core atlas_dsp)
+atlas_apply_warnings(atlas_stage1_probe)
+
+# ---------------------------------------------------------------------------
+# 6. Automated Verification Tests (CTest)
+# ---------------------------------------------------------------------------
+if (ATLAS_BUILD_TESTS)
+    enable_testing()
+
+    set(ATLAS_TEST_TARGETS
+        test_spsc_ring_buffer
+        test_rt_zero_alloc
+        test_pdc_alignment
+        test_rt_vs_offline_pcm_parity
+        test_loopback_latency
+    )
+
+    foreach(t ${ATLAS_TEST_TARGETS})
+        add_executable(${t} tests/${t}.cpp)
+        target_link_libraries(${t} PRIVATE atlas_audio atlas_graph atlas_core atlas_dsp)
+        atlas_apply_warnings(${t})
+        add_test(NAME ${t} COMMAND ${t})
+    endforeach()
+endif()

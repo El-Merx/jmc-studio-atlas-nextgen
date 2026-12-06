@@ -1,0 +1,12 @@
+build/
+out/
+cmake-build-*/
+*.wav
+*.mp4
+*.exe
+*.obj
+*.pdb
+*.ilk
+.vs/
+.vscode/
+.DS_Store

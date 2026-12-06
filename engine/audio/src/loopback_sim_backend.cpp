@@ -1,0 +1,124 @@
+#include "atlas/audio/loopback_sim_backend.hpp"
+
+#include <algorithm>
+#include <chrono>
+
+namespace atlas::audio {
+
+LoopbackSimBackend::LoopbackSimBackend(uint32_t simulatedDriverInSamples,
+                                       uint32_t simulatedDriverOutSamples,
+                                       bool hardwareLoopbackCable)
+    : simDriverInSamples_(simulatedDriverInSamples),
+      simDriverOutSamples_(simulatedDriverOutSamples),
+      hardwareLoopbackCable_(hardwareLoopbackCable) {}
+
+LoopbackSimBackend::~LoopbackSimBackend() {
+    close();
+}
+
+std::vector<AudioDeviceInfo> LoopbackSimBackend::enumerateDevices() {
+    AudioDeviceInfo dev;
+    dev.id = "atlas-sim-umc1820-loopback";
+    dev.name = "ATLAS Virtual Loopback Interface (18x20 Sim)";
+    dev.backend = BackendType::LoopbackSim;
+    dev.maxInputChannels = 18;
+    dev.maxOutputChannels = 20;
+    dev.supportedSampleRates = {44100.0, 48000.0, 88200.0, 96000.0};
+    dev.isDefault = true;
+    return {dev};
+}
+
+bool LoopbackSimBackend::open(const AudioStreamConfig& config, AudioCallback callback) {
+    close();
+    if (!callback || config.bufferSize == 0 || config.sampleRate <= 0.0) {
+        return false;
+    }
+
+    config_ = config;
+    callback_ = std::move(callback);
+
+    const ChannelCount inCh = std::max<ChannelCount>(1, config_.inputChannels);
+    const ChannelCount outCh = std::max<ChannelCount>(1, config_.outputChannels);
+    inputBuf_.allocate(inCh, config_.bufferSize);
+    outputBuf_.allocate(outCh, config_.bufferSize);
+    inputBuf_.clear(config_.bufferSize);
+    outputBuf_.clear(config_.bufferSize);
+
+    // Total round-trip hardware+buffer delay seen by an impulse sent on output and read on input:
+    // Because output of block N is fed into input starting at block N+1 (1 block = bufferSize),
+    // we add (simDriverInSamples_ + simDriverOutSamples_) via delay line so total measured latency
+    // equals (simDriverInSamples_ + simDriverOutSamples_ + bufferSize).
+    const ChannelCount loopCh = std::min(inCh, outCh);
+    const uint32_t extraDelay = simDriverInSamples_ + simDriverOutSamples_;
+    loopbackDelay_.prepare(loopCh, extraDelay + config_.bufferSize);
+    loopbackDelay_.setDelaySamples(extraDelay);
+
+    opened_.store(true, std::memory_order_release);
+    return true;
+}
+
+bool LoopbackSimBackend::start() {
+    if (!opened_.load(std::memory_order_acquire) || running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    running_.store(true, std::memory_order_release);
+    worker_ = std::thread(&LoopbackSimBackend::audioThreadMain, this);
+    return true;
+}
+
+void LoopbackSimBackend::stop() {
+    if (running_.exchange(false, std::memory_order_acq_rel)) {
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+}
+
+void LoopbackSimBackend::close() {
+    stop();
+    opened_.store(false, std::memory_order_release);
+    callback_ = nullptr;
+}
+
+LatencyBreakdown LoopbackSimBackend::latencyBreakdown(uint32_t pluginPdcSamples) const noexcept {
+    LatencyBreakdown b;
+    b.driverInputSamples = simDriverInSamples_;
+    b.driverOutputSamples = simDriverOutSamples_;
+    b.engineBufferSamples = config_.bufferSize;
+    b.pluginPdcSamples = pluginPdcSamples;
+    b.sampleRate = config_.sampleRate;
+    return b;
+}
+
+void LoopbackSimBackend::pumpOneBlockDeterministic() {
+    if (!opened_.load(std::memory_order_acquire) || !callback_) {
+        return;
+    }
+
+    outputBuf_.clear(config_.bufferSize);
+    callback_(inputBuf_, outputBuf_, config_.bufferSize);
+
+    if (hardwareLoopbackCable_) {
+        const ChannelCount ch = std::min(inputBuf_.channels(), outputBuf_.channels());
+        for (ChannelCount c = 0; c < ch; ++c) {
+            std::copy_n(outputBuf_.channelData(c), config_.bufferSize, inputBuf_.channelData(c));
+        }
+        loopbackDelay_.process(inputBuf_, config_.bufferSize);
+    } else {
+        inputBuf_.clear(config_.bufferSize);
+    }
+}
+
+void LoopbackSimBackend::audioThreadMain() {
+    const auto blockPeriod = std::chrono::duration<double>(
+        static_cast<double>(config_.bufferSize) / config_.sampleRate);
+    auto nextWake = std::chrono::steady_clock::now();
+
+    while (running_.load(std::memory_order_acquire)) {
+        pumpOneBlockDeterministic();
+        nextWake += std::chrono::duration_cast<std::chrono::steady_clock::duration>(blockPeriod);
+        std::this_thread::sleep_until(nextWake);
+    }
+}
+
+} // namespace atlas::audio

@@ -122,6 +122,21 @@ target_link_libraries(atlas_project PUBLIC atlas_graph atlas_dsp atlas_midi atla
 atlas_apply_warnings(atlas_project)
 
 # ---------------------------------------------------------------------------
+# 6b. atlas_video (1-8 Video Compositor, A/V Sync, DXGI/MF Capture, Unified Exporter)
+# ---------------------------------------------------------------------------
+add_library(atlas_video STATIC
+    engine/video/src/video_compositor.cpp
+    engine/video/src/video_capture_win32.cpp
+    engine/video/src/unified_exporter.cpp
+)
+target_include_directories(atlas_video PUBLIC engine/video/include)
+target_link_libraries(atlas_video PUBLIC atlas_graph atlas_core atlas_dsp)
+if (WIN32)
+    target_link_libraries(atlas_video PRIVATE dxgi mf mfplat mfreadwrite mfuuid ole32)
+endif()
+atlas_apply_warnings(atlas_video)
+
+# ---------------------------------------------------------------------------
 # 7. atlas_audio (IAudioBackend, LoopbackSim, LoopbackMeasurer, WASAPI, ASIO)
 # ---------------------------------------------------------------------------
 add_library(atlas_audio STATIC
@@ -167,7 +182,7 @@ target_link_libraries(atlas_plugin_scanner PRIVATE atlas_vst3)
 atlas_apply_warnings(atlas_plugin_scanner)
 
 # ---------------------------------------------------------------------------
-# 9. Cumulative Automated Tests (Stage 0 + Stage 1 + Stage 2 + Stage 3)
+# 9. Cumulative Automated Tests (Stages 0 + 1 + 2 + 3 + 4)
 # ---------------------------------------------------------------------------
 if (ATLAS_BUILD_TESTS)
     enable_testing()
@@ -189,11 +204,13 @@ if (ATLAS_BUILD_TESTS)
         test_jmc_signal_fx_chain
         test_mixer_buses_sends_automation_export
         test_project_save_load_recovery
+        test_video_compositor_and_sync
+        test_unified_audio_video_export
     )
 
     foreach(t ${ATLAS_TEST_TARGETS})
         add_executable(${t} tests/${t}.cpp)
-        target_link_libraries(${t} PRIVATE atlas_project atlas_audio atlas_graph atlas_vst3 atlas_midi atlas_core atlas_dsp)
+        target_link_libraries(${t} PRIVATE atlas_video atlas_project atlas_audio atlas_graph atlas_vst3 atlas_midi atlas_core atlas_dsp)
         atlas_apply_warnings(${t})
         add_test(NAME ${t} COMMAND ${t})
     endforeach()

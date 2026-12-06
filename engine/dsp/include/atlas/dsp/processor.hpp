@@ -8,9 +8,12 @@
 #include <cmath>
 #include <string_view>
 
+#include "atlas/midi/midi_event.hpp"
+#include <vector>
+
 namespace atlas::dsp {
 
-/// Base interface for all native DSP effects and future VST3 wrappers.
+/// Base interface for all native DSP effects, virtual instruments, and VST3 wrappers.
 class IAudioProcessor {
 public:
     virtual ~IAudioProcessor() = default;
@@ -20,11 +23,31 @@ public:
     virtual void reset() noexcept = 0;
     [[nodiscard]] virtual uint32_t getLatencySamples() const noexcept { return 0; }
 
+    [[nodiscard]] virtual bool acceptsMidi() const noexcept { return false; }
+    [[nodiscard]] virtual bool isInstrument() const noexcept { return false; }
+    virtual void setProcessingMode(bool /*offline*/) noexcept {}
+
     void setBypassed(bool bypassed) noexcept { bypassed_.store(bypassed, std::memory_order_release); }
     [[nodiscard]] bool isBypassed() const noexcept { return bypassed_.load(std::memory_order_acquire); }
 
+    /// Parameter automation interface (normalized 0.0 .. 1.0)
+    [[nodiscard]] virtual uint32_t getParameterCount() const noexcept { return 0; }
+    virtual bool setParameterNormalized(uint32_t /*paramId*/, double /*value*/) noexcept { return false; }
+    [[nodiscard]] virtual double getParameterNormalized(uint32_t /*paramId*/) const noexcept { return 0.0; }
+
+    /// Preset & session state persistence (non-RT thread)
+    [[nodiscard]] virtual std::vector<uint8_t> saveState() const { return {}; }
+    virtual bool loadState(const std::vector<uint8_t>& /*state*/) { return false; }
+
     /// RT-safe processing method. Must never allocate or block.
     virtual void process(AudioBuffer& buffer, BufferSize numFrames) noexcept = 0;
+
+    /// RT-safe processing with sample-accurate MIDI events (used by instruments & MIDI FX).
+    virtual void processWithMidi(AudioBuffer& buffer,
+                                 const midi::MidiBuffer& /*midiIn*/,
+                                 BufferSize numFrames) noexcept {
+        process(buffer, numFrames);
+    }
 
 protected:
     std::atomic<bool> bypassed_{false};

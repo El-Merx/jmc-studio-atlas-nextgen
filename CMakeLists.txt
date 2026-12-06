@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(JMCStudioAtlasNextGen VERSION 0.2.0 LANGUAGES CXX)
+project(JMCStudioAtlasNextGen VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,6 +22,35 @@ function(atlas_apply_warnings target_name)
 endfunction()
 
 # ---------------------------------------------------------------------------
+# Fetch Official Steinberg VST3 pluginterfaces (v3.8.1_build_84 — MIT License)
+# ---------------------------------------------------------------------------
+include(FetchContent)
+FetchContent_Declare(
+    vst3_pluginterfaces
+    GIT_REPOSITORY https://github.com/steinbergmedia/vst3_pluginterfaces.git
+    GIT_TAG v3.8.1_build_84
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(vst3_pluginterfaces)
+
+add_library(atlas_vst3_pluginterfaces STATIC
+    ${vst3_pluginterfaces_SOURCE_DIR}/base/coreiids.cpp
+    ${vst3_pluginterfaces_SOURCE_DIR}/base/funknown.cpp
+    ${vst3_pluginterfaces_SOURCE_DIR}/base/ustring.cpp
+    ${vst3_pluginterfaces_SOURCE_DIR}/base/conststringtable.cpp
+)
+target_include_directories(atlas_vst3_pluginterfaces PUBLIC
+    ${vst3_pluginterfaces_SOURCE_DIR}/..
+    ${vst3_pluginterfaces_SOURCE_DIR}
+)
+# Create a clean header alias so #include "pluginterfaces/..." always resolves
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/vst3_inc")
+if (NOT EXISTS "${CMAKE_BINARY_DIR}/vst3_inc/pluginterfaces")
+    file(CREATE_LINK "${vst3_pluginterfaces_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/vst3_inc/pluginterfaces" SYMBOLIC COPY_ON_ERROR)
+endif()
+target_include_directories(atlas_vst3_pluginterfaces PUBLIC "${CMAKE_BINARY_DIR}/vst3_inc")
+
+# ---------------------------------------------------------------------------
 # 1. atlas_core (Clock, Metronome, Lock-Free SPSC, Telemetry, Recorders, ResourceMonitor)
 # ---------------------------------------------------------------------------
 add_library(atlas_core STATIC
@@ -34,6 +63,7 @@ add_library(atlas_core STATIC
 target_include_directories(atlas_core PUBLIC
     engine/core/include
     engine/dsp/include
+    engine/midi/include
     engine/graph/include
 )
 find_package(Threads REQUIRED)
@@ -44,24 +74,50 @@ endif()
 atlas_apply_warnings(atlas_core)
 
 # ---------------------------------------------------------------------------
-# 2. atlas_dsp (AudioBuffer, PDC DelayLine, IAudioProcessor, Native DSP)
+# 2. atlas_midi (Sample-Accurate MidiBuffer, MidiClip, Piano Roll Quantize, SMF I/O, Built-in VSTi)
+# ---------------------------------------------------------------------------
+add_library(atlas_midi STATIC
+    engine/midi/src/midi_clip.cpp
+    engine/midi/src/smf_io.cpp
+)
+target_include_directories(atlas_midi PUBLIC engine/midi/include)
+target_link_libraries(atlas_midi PUBLIC atlas_core)
+atlas_apply_warnings(atlas_midi)
+
+# ---------------------------------------------------------------------------
+# 3. atlas_dsp (AudioBuffer, PDC DelayLine, IAudioProcessor, Native DSP)
 # ---------------------------------------------------------------------------
 add_library(atlas_dsp INTERFACE)
 target_include_directories(atlas_dsp INTERFACE engine/dsp/include)
-target_link_libraries(atlas_dsp INTERFACE atlas_core)
+target_link_libraries(atlas_dsp INTERFACE atlas_core atlas_midi)
 
 # ---------------------------------------------------------------------------
-# 3. atlas_graph (Unified Audio Processing Graph: RT + Offline Master Export)
+# 4. atlas_vst3 (Steinberg VST3 SDK 3.8+ MIT Host & Out-of-Process Plugin Registry)
+# ---------------------------------------------------------------------------
+add_library(atlas_vst3 STATIC
+    engine/vst3/src/vst3_iids.cpp
+    engine/vst3/src/plugin_registry.cpp
+    engine/vst3/src/vst3_host.cpp
+)
+target_include_directories(atlas_vst3 PUBLIC engine/vst3/include)
+target_link_libraries(atlas_vst3 PUBLIC atlas_core atlas_dsp atlas_midi atlas_vst3_pluginterfaces)
+if (UNIX AND NOT APPLE)
+    target_link_libraries(atlas_vst3 PRIVATE ${CMAKE_DL_LIBS})
+endif()
+atlas_apply_warnings(atlas_vst3)
+
+# ---------------------------------------------------------------------------
+# 5. atlas_graph (Unified Audio Processing Graph: RT + Offline Master Export)
 # ---------------------------------------------------------------------------
 add_library(atlas_graph STATIC
     engine/graph/src/audio_graph.cpp
 )
 target_include_directories(atlas_graph PUBLIC engine/graph/include)
-target_link_libraries(atlas_graph PUBLIC atlas_core atlas_dsp)
+target_link_libraries(atlas_graph PUBLIC atlas_core atlas_dsp atlas_midi)
 atlas_apply_warnings(atlas_graph)
 
 # ---------------------------------------------------------------------------
-# 4. atlas_audio (IAudioBackend, LoopbackSim, LoopbackMeasurer, WASAPI, ASIO)
+# 6. atlas_audio (IAudioBackend, LoopbackSim, LoopbackMeasurer, WASAPI, ASIO)
 # ---------------------------------------------------------------------------
 add_library(atlas_audio STATIC
     engine/audio/src/loopback_sim_backend.cpp
@@ -85,22 +141,28 @@ endif()
 atlas_apply_warnings(atlas_audio)
 
 # ---------------------------------------------------------------------------
-# 5. Stage 0 Probe CLI & Stage 1 Windows x64 Diagnostic Executable
+# 7. Executables: Stage 1 Diagnostic CLI & Out-of-Process VST3 Scanner
 # ---------------------------------------------------------------------------
 add_executable(atlas_stage1_probe
     apps/atlas-stage1-cli/main.cpp
 )
-target_link_libraries(atlas_stage1_probe PRIVATE atlas_audio atlas_graph atlas_core atlas_dsp)
+target_link_libraries(atlas_stage1_probe PRIVATE atlas_audio atlas_graph atlas_core atlas_dsp atlas_midi)
 atlas_apply_warnings(atlas_stage1_probe)
 
 add_executable(atlas_stage1_diag
     apps/atlas-stage1-diag/main.cpp
 )
-target_link_libraries(atlas_stage1_diag PRIVATE atlas_audio atlas_graph atlas_core atlas_dsp)
+target_link_libraries(atlas_stage1_diag PRIVATE atlas_audio atlas_graph atlas_core atlas_dsp atlas_midi)
 atlas_apply_warnings(atlas_stage1_diag)
 
+add_executable(atlas_plugin_scanner
+    apps/atlas-plugin-scanner/main.cpp
+)
+target_link_libraries(atlas_plugin_scanner PRIVATE atlas_vst3)
+atlas_apply_warnings(atlas_plugin_scanner)
+
 # ---------------------------------------------------------------------------
-# 6. Automated Verification, Stability, Concurrency & Performance Tests (CTest)
+# 8. Cumulative Automated Tests (Stage 0 + Stage 1 + Stage 2)
 # ---------------------------------------------------------------------------
 if (ATLAS_BUILD_TESTS)
     enable_testing()
@@ -116,11 +178,14 @@ if (ATLAS_BUILD_TESTS)
         test_sustained_stress_stability
         test_channel_isolation_and_wav_parity
         test_device_recovery_and_reopen
+        test_midi_smf_roundtrip
+        test_midi_vsti_and_offline_parity
+        test_vst3_host_and_scanner
     )
 
     foreach(t ${ATLAS_TEST_TARGETS})
         add_executable(${t} tests/${t}.cpp)
-        target_link_libraries(${t} PRIVATE atlas_audio atlas_graph atlas_core atlas_dsp)
+        target_link_libraries(${t} PRIVATE atlas_audio atlas_graph atlas_vst3 atlas_midi atlas_core atlas_dsp)
         atlas_apply_warnings(${t})
         add_test(NAME ${t} COMMAND ${t})
     endforeach()

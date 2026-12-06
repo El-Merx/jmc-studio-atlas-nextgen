@@ -5,6 +5,8 @@
 #include "atlas/dsp/audio_buffer.hpp"
 #include "atlas/dsp/delay_line.hpp"
 #include "atlas/dsp/processor.hpp"
+#include "atlas/midi/midi_clip.hpp"
+#include "atlas/midi/midi_event.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -13,6 +15,19 @@
 #include <vector>
 
 namespace atlas::graph {
+
+enum class ProcessingQualityMode : uint32_t {
+    HighQualityMix = 0,
+    LowLatencyTracking = 1
+};
+
+struct BypassedPluginNotice {
+    size_t trackIndex{0};
+    std::string trackName;
+    std::string pluginName;
+    uint32_t reportedLatencySamples{0};
+    uint32_t thresholdSamples{0};
+};
 
 struct AudioClip {
     SamplePos timelineStart{0};
@@ -33,15 +48,20 @@ struct TrackNode {
     /// Disabling inputMonitoring only disables live hardware pass-through;
     /// it NEVER silences or modifies recorded clips or their insert chain.
     bool inputMonitoring{false};
+    /// Section 6: Backing/accompaniment tracks do not occupy audiovisual canvas slots.
+    bool isBackingTrack{false};
     ChannelCount inputChannelOffset{0};
     float gainLinear{1.0f};
     float pan{0.0f};
 
     std::vector<AudioClip> clips;
+    std::vector<midi::MidiClip> midiClips;
+    std::shared_ptr<dsp::IAudioProcessor> instrument;
     std::vector<std::shared_ptr<dsp::IAudioProcessor>> inserts;
 
     // Preallocated RT working state (never resized during processBlock)
     dsp::AudioBuffer scratchBuffer;
+    midi::MidiBuffer scratchMidi;
     dsp::DelayLine pdcDelayLine;
     uint32_t reportedInsertLatency{0};
     uint32_t appliedPdcDelay{0};
@@ -60,6 +80,17 @@ public:
 
     void addMasterInsert(std::shared_ptr<dsp::IAudioProcessor> proc);
     void setMasterGainLinear(float gain) noexcept { masterGain_.store(gain, std::memory_order_release); }
+    void setBpm(double bpm) noexcept { bpm_.store(bpm > 10.0 ? bpm : 120.0, std::memory_order_release); }
+    [[nodiscard]] double bpm() const noexcept { return bpm_.load(std::memory_order_acquire); }
+
+    /// Section 4: Low-Latency Tracking mode vs High-Quality Mix mode.
+    /// Any plugin exceeding `lowLatencyThresholdSamples` is temporarily bypassed in Tracking mode
+    /// and reported via `lowLatencyBypassedPlugins()`.
+    void setQualityMode(ProcessingQualityMode mode, uint32_t lowLatencyThresholdSamples = 144) noexcept;
+    [[nodiscard]] ProcessingQualityMode qualityMode() const noexcept {
+        return static_cast<ProcessingQualityMode>(qualityMode_.load(std::memory_order_acquire));
+    }
+    [[nodiscard]] std::vector<BypassedPluginNotice> lowLatencyBypassedPlugins() const;
 
     /// Must be called on non-RT thread before streaming or offline export.
     void prepare(SampleRate sampleRate, BufferSize maxBlockSize, uint32_t maxPdcSamples = kDefaultMaxPdcSamples);
@@ -67,7 +98,7 @@ public:
     /// Recalculates per-track PDC compensation so all parallel tracks align sample-accurately at Master.
     void recalculatePdc() noexcept;
 
-    /// Resets all DSP states and delay lines for deterministic playback/export from t=0.
+    /// Resets all DSP states, instruments, and delay lines for deterministic playback/export from t=0.
     void reset() noexcept;
 
     [[nodiscard]] uint32_t totalGraphLatencySamples() const noexcept { return totalLatencySamples_; }
@@ -78,10 +109,11 @@ public:
                       const dsp::AudioBuffer* liveInputs,
                       dsp::AudioBuffer& masterOut,
                       BufferSize numFrames,
-                      core::RtTelemetry* telemetry = nullptr) noexcept;
+                      core::RtTelemetry* telemetry = nullptr,
+                      const midi::MidiBuffer* liveMidiInput = nullptr) noexcept;
 
-    /// Offline master render using the EXACT same processBlock() path.
-    /// Renders `totalFrames` starting at `startPos` into a planar stereo AudioBuffer.
+    /// Offline master render using the EXACT same processBlock() path in HighQualityMix mode.
+    /// Automatically renders all MIDI clips through their virtual instruments + all audio/FX/PDC.
     dsp::AudioBuffer renderOfflineToBuffer(SamplePos startPos,
                                            SamplePos totalFrames,
                                            BufferSize blockSize = 256);
@@ -93,6 +125,8 @@ public:
                             BufferSize blockSize = 256);
 
 private:
+    [[nodiscard]] bool isTemporarilyBypassedForTracking(const dsp::IAudioProcessor& proc) const noexcept;
+
     SampleRate sampleRate_{48000.0};
     BufferSize maxBlockSize_{256};
     uint32_t maxPdcSamples_{kDefaultMaxPdcSamples};
@@ -101,6 +135,9 @@ private:
     std::vector<TrackNode> tracks_;
     std::vector<std::shared_ptr<dsp::IAudioProcessor>> masterInserts_;
     std::atomic<float> masterGain_{1.0f};
+    std::atomic<double> bpm_{120.0};
+    std::atomic<uint32_t> qualityMode_{static_cast<uint32_t>(ProcessingQualityMode::HighQualityMix)};
+    std::atomic<uint32_t> lowLatencyThreshold_{144}; // 3.0 ms @ 48 kHz
 };
 
 } // namespace atlas::graph

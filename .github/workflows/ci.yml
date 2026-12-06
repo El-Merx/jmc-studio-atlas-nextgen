@@ -1,4 +1,4 @@
-name: ATLAS Core CI (Windows x64 + Ubuntu x64)
+name: ATLAS Stage 1 CI & Windows x64 Diagnostic Build
 
 on:
   push:
@@ -25,14 +25,26 @@ jobs:
       - name: Build
         run: cmake --build build --config Release
 
-      - name: Run Automated Architecture & Audio Core Tests
-        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Run All Automated Audio Core, Concurrency & 60s Stress Tests
+        run: ctest --test-dir build -C Release --output-on-failure --verbose
 
-      - name: Run Stage 1 Architecture Probe
+      - name: Run Stage 1 Diagnostic Self-Check (LoopbackSim)
         shell: bash
         run: |
-          if [ -f build/Release/atlas_stage1_probe.exe ]; then
-            ./build/Release/atlas_stage1_probe.exe
+          if [ -f build/Release/atlas_stage1_diag.exe ]; then
+            ./build/Release/atlas_stage1_diag.exe --list
+            ./build/Release/atlas_stage1_diag.exe --backend sim --mode loopback --duration 3
           else
-            ./build/atlas_stage1_probe
+            ./build/atlas_stage1_diag --list
+            ./build/atlas_stage1_diag --backend sim --mode loopback --duration 3
           fi
+
+      - name: Upload Standalone Windows x64 Diagnostic Executable
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: atlas-stage1-diag-windows-x64
+          path: |
+            build/Release/atlas_stage1_diag.exe
+            docs/STAGE1_UMC1820_VALIDATION_GUIDE.md
+          retention-days: 90

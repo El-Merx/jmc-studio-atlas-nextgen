@@ -18,6 +18,9 @@ De acuerdo con la **Sección 11** (*"No inventes resultados ni confundas compila
 | Paridad bit-a-bit (PCM) entre máster en tiempo real y exportación offline | Automatizada | **PASS** (`max_abs_diff = 0.000e+00`, RT 64 vs Offline 256) | `tests/test_rt_vs_offline_pcm_parity.cpp` |
 | Medición de latencia round-trip por impulso (loopback simulado) | Automatizada | **PASS** (290/290 muestras exactas) | `tests/test_loopback_latency.cpp` |
 | Grabación no destructiva vía anillo lock-free a WAV 32-bit float | Automatizada | **PASS** (48,000 frames, 0 drops, 0 XRuns, max 128 us / 2666 us) | `apps/atlas-stage1-cli` |
+| Metrónomo sample-accurate, conteo previo (4/4), cambio de compás (4/4 -> 3/4) y Tap Tempo | Automatizada | **PASS** (96,000 muestras exactas, 120 -> 150 BPM) | `tests/test_metronome_tap_tempo.cpp` |
+| Grabación multipista simultánea (8 canales) + Overdub con compensación de latencia | Automatizada | **PASS** (8 pistas, 0 drops, error de alineación = 0 muestras) | `tests/test_multitrack_overdub_compensation.cpp` |
+| Estabilidad sostenida 60 s (45,000 callbacks RT @ 48 kHz / 64 muestras, 8 pistas + DSP + PDC + disco) | Automatizada | **PASS** (0 allocs RT, 0 XRuns, 0 drops, avg 15.23 us / p99 60 us, DSP 1.14%, RAM 8.22->8.33 MB) | `tests/test_sustained_stress_stability.cpp` |
 
 ---
 

@@ -3,21 +3,23 @@
 #include "atlas/audio/audio_backend.hpp"
 
 #include <atomic>
+#include <memory>
+#include <string>
 
 namespace atlas::audio {
 
-/// Steinberg ASIO Backend Adapter (Windows x64).
-/// Compiled with full ASIO SDK support when -DATLAS_ASIO_SDK_DIR=<path> is provided.
-/// Designed for multichannel hardware interfaces (e.g. Behringer UMC1820 18x20).
+/// Native Windows x64 ASIO Backend.
+/// Supports full-duplex multichannel capture & playback (e.g. Behringer UMC1820 18x20),
+/// independent input/output channel selection, driver control panel, and zero-alloc RT callbacks.
 class AsioBackend final : public IAudioBackend {
 public:
-    AsioBackend() = default;
+    AsioBackend();
     ~AsioBackend() override;
 
     [[nodiscard]] BackendType type() const noexcept override { return BackendType::ASIO; }
     [[nodiscard]] std::string backendName() const override;
 
-    [[nodiscard]] static bool isSdkEnabled() noexcept;
+    [[nodiscard]] static bool isNativeAsioAvailable() noexcept;
 
     [[nodiscard]] std::vector<AudioDeviceInfo> enumerateDevices() override;
 
@@ -29,11 +31,23 @@ public:
     [[nodiscard]] bool isRunning() const noexcept override { return running_.load(std::memory_order_acquire); }
     [[nodiscard]] LatencyBreakdown latencyBreakdown(uint32_t pluginPdcSamples = 0) const noexcept override;
 
+    bool openControlPanel() override;
+    [[nodiscard]] bool hasResetRequest() const noexcept override {
+        return resetRequested_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] BufferSize actualBufferSize() const noexcept override { return actualBufferSize_; }
+    [[nodiscard]] SampleRate actualSampleRate() const noexcept override { return actualSampleRate_; }
+
+    [[nodiscard]] std::string lastError() const;
+
 private:
-    AudioStreamConfig config_{};
-    uint32_t driverInSamples_{0};
-    uint32_t driverOutSamples_{0};
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> resetRequested_{false};
+    BufferSize actualBufferSize_{0};
+    SampleRate actualSampleRate_{0.0};
 };
 
 } // namespace atlas::audio

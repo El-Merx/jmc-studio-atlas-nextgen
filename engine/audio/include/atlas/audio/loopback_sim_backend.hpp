@@ -31,6 +31,8 @@ public:
 
     [[nodiscard]] bool isRunning() const noexcept override { return running_.load(std::memory_order_acquire); }
     [[nodiscard]] LatencyBreakdown latencyBreakdown(uint32_t pluginPdcSamples = 0) const noexcept override;
+    [[nodiscard]] BufferSize actualBufferSize() const noexcept override { return config_.bufferSize; }
+    [[nodiscard]] SampleRate actualSampleRate() const noexcept override { return config_.sampleRate; }
 
     /// Deterministic single-block pump (for automated tests without wall-clock jitter).
     void pumpOneBlockDeterministic();

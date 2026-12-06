@@ -22,17 +22,36 @@ struct AudioDeviceInfo {
     BackendType backend{BackendType::LoopbackSim};
     ChannelCount maxInputChannels{0};
     ChannelCount maxOutputChannels{0};
+    BufferSize minBufferSize{32};
+    BufferSize maxBufferSize{4096};
+    BufferSize preferredBufferSize{128};
     std::vector<SampleRate> supportedSampleRates;
+    std::vector<std::string> inputChannelNames;
+    std::vector<std::string> outputChannelNames;
     bool isDefault{false};
 };
 
 struct AudioStreamConfig {
+    /// Unified device ID (ASIO / LoopbackSim) or fallback when input/output IDs are empty.
     std::string deviceId;
+    /// Optional separate device IDs for full-duplex WASAPI.
+    std::string inputDeviceId;
+    std::string outputDeviceId;
+
     SampleRate sampleRate{48000.0};
     BufferSize bufferSize{128};
+
+    /// Used when selectedInputChannels / selectedOutputChannels are empty (0..N-1).
     ChannelCount inputChannels{2};
     ChannelCount outputChannels{2};
+
+    /// Independent physical channel selection (0-based hardware channel indices).
+    /// Example for Behringer UMC1820: {0, 1, 2, 3} inputs and {0, 1} outputs.
+    std::vector<ChannelCount> selectedInputChannels;
+    std::vector<ChannelCount> selectedOutputChannels;
+
     bool exclusiveMode{false};
+    void* nativeWindowHandle{nullptr}; // Optional HWND for ASIO init / control panel
 };
 
 /// Real-time audio callback invoked by the backend.
@@ -57,6 +76,16 @@ public:
 
     [[nodiscard]] virtual bool isRunning() const noexcept = 0;
     [[nodiscard]] virtual LatencyBreakdown latencyBreakdown(uint32_t pluginPdcSamples = 0) const noexcept = 0;
+
+    /// Optional: opens native driver control panel (supported by ASIO drivers on Windows).
+    virtual bool openControlPanel() { return false; }
+
+    /// Optional: returns true if the driver requested a reset (e.g. ASIO buffer/SR change).
+    [[nodiscard]] virtual bool hasResetRequest() const noexcept { return false; }
+
+    /// Returns the actual active buffer size and sample rate negotiated with the driver.
+    [[nodiscard]] virtual BufferSize actualBufferSize() const noexcept { return 0; }
+    [[nodiscard]] virtual SampleRate actualSampleRate() const noexcept { return 0.0; }
 };
 
 } // namespace atlas::audio

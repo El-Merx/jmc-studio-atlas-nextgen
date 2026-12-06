@@ -1,11 +1,16 @@
 cmake_minimum_required(VERSION 3.20)
-project(JMCStudioAtlasNextGen VERSION 0.1.0 LANGUAGES CXX)
+project(JMCStudioAtlasNextGen VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(ATLAS_BUILD_TESTS "Build automated unit and architecture verification tests" ON)
+# Use static CRT (/MT) on Windows Release so diagnostic executables are standalone
+if (MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+option(ATLAS_BUILD_TESTS "Build automated unit, stability, and architecture verification tests" ON)
 set(ATLAS_ASIO_SDK_DIR "" CACHE PATH "Optional path to Steinberg ASIO SDK root directory (Windows)")
 
 function(atlas_apply_warnings target_name)
@@ -17,15 +22,25 @@ function(atlas_apply_warnings target_name)
 endfunction()
 
 # ---------------------------------------------------------------------------
-# 1. atlas_core (Clock, Lock-Free SPSC, Telemetry, WAV Writer, Disk Recorder)
+# 1. atlas_core (Clock, Metronome, Lock-Free SPSC, Telemetry, Recorders, ResourceMonitor)
 # ---------------------------------------------------------------------------
 add_library(atlas_core STATIC
     engine/core/src/wav_writer.cpp
+    engine/core/src/wav_reader.cpp
     engine/core/src/disk_recorder.cpp
+    engine/core/src/multitrack_recorder.cpp
+    engine/core/src/resource_monitor.cpp
 )
-target_include_directories(atlas_core PUBLIC engine/core/include)
+target_include_directories(atlas_core PUBLIC
+    engine/core/include
+    engine/dsp/include
+    engine/graph/include
+)
 find_package(Threads REQUIRED)
 target_link_libraries(atlas_core PUBLIC Threads::Threads)
+if (WIN32)
+    target_link_libraries(atlas_core PRIVATE psapi)
+endif()
 atlas_apply_warnings(atlas_core)
 
 # ---------------------------------------------------------------------------
@@ -57,7 +72,7 @@ add_library(atlas_audio STATIC
 target_include_directories(atlas_audio PUBLIC engine/audio/include)
 target_link_libraries(atlas_audio PUBLIC atlas_core atlas_dsp)
 if (WIN32)
-    target_link_libraries(atlas_audio PRIVATE ole32 avrt mmdevapi)
+    target_link_libraries(atlas_audio PRIVATE ole32 avrt mmdevapi advapi32 user32)
     if (ATLAS_ASIO_SDK_DIR AND EXISTS "${ATLAS_ASIO_SDK_DIR}/common/asio.h")
         target_compile_definitions(atlas_audio PRIVATE ATLAS_ENABLE_ASIO=1)
         target_include_directories(atlas_audio PRIVATE
@@ -70,7 +85,7 @@ endif()
 atlas_apply_warnings(atlas_audio)
 
 # ---------------------------------------------------------------------------
-# 5. Stage 0/1 Functional Prototype CLI
+# 5. Stage 0 Probe CLI & Stage 1 Windows x64 Diagnostic Executable
 # ---------------------------------------------------------------------------
 add_executable(atlas_stage1_probe
     apps/atlas-stage1-cli/main.cpp
@@ -78,8 +93,14 @@ add_executable(atlas_stage1_probe
 target_link_libraries(atlas_stage1_probe PRIVATE atlas_audio atlas_graph atlas_core atlas_dsp)
 atlas_apply_warnings(atlas_stage1_probe)
 
+add_executable(atlas_stage1_diag
+    apps/atlas-stage1-diag/main.cpp
+)
+target_link_libraries(atlas_stage1_diag PRIVATE atlas_audio atlas_graph atlas_core atlas_dsp)
+atlas_apply_warnings(atlas_stage1_diag)
+
 # ---------------------------------------------------------------------------
-# 6. Automated Verification Tests (CTest)
+# 6. Automated Verification, Stability, Concurrency & Performance Tests (CTest)
 # ---------------------------------------------------------------------------
 if (ATLAS_BUILD_TESTS)
     enable_testing()
@@ -90,6 +111,9 @@ if (ATLAS_BUILD_TESTS)
         test_pdc_alignment
         test_rt_vs_offline_pcm_parity
         test_loopback_latency
+        test_metronome_tap_tempo
+        test_multitrack_overdub_compensation
+        test_sustained_stress_stability
     )
 
     foreach(t ${ATLAS_TEST_TARGETS})

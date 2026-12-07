@@ -22,10 +22,14 @@ int main() {
     // 1. Generate 2 REAL moving video source files (2.5 seconds each, 30 fps)
     const std::string vid1 = (workDir / "cam1_moving.mp4").string();
     const std::string vid2 = (workDir / "cam2_moving.mp4").string();
-    const std::string cmd1 = "\"" + ffmpegBin +
+    std::string cmd1 = "\"" + ffmpegBin +
         "\" -y -loglevel error -f lavfi -i testsrc2=size=640x360:rate=30:duration=2.5 -c:v mpeg4 -pix_fmt yuv420p \"" + vid1 + "\"";
-    const std::string cmd2 = "\"" + ffmpegBin +
+    std::string cmd2 = "\"" + ffmpegBin +
         "\" -y -loglevel error -f lavfi -i smptebars=size=640x360:rate=30:duration=2.5 -c:v mpeg4 -pix_fmt yuv420p \"" + vid2 + "\"";
+#ifdef _WIN32
+    cmd1 = "\"" + cmd1 + "\"";
+    cmd2 = "\"" + cmd2 + "\"";
+#endif
 
     if (std::system(cmd1.c_str()) != 0 || std::system(cmd2.c_str()) != 0) {
         std::cerr << "FAIL: Could not generate real moving source MP4s with FFmpeg (" << ffmpegBin << ").\n";

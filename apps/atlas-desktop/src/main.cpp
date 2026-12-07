@@ -68,9 +68,12 @@ int runSmokeTest(const std::string& outDirStr) {
     // Verify bundled FFmpeg + real MP4 export + decode probe
     const std::string ffmpegBin = atlas::video::resolveBundledToolPath("ffmpeg");
     const std::string srcVid = (outDir / "smoke_input.mp4").string();
-    const std::string genCmd = "\"" + ffmpegBin +
+    std::string genCmd = "\"" + ffmpegBin +
         "\" -y -loglevel error -f lavfi -i testsrc2=size=320x180:rate=30:duration=1 -c:v mpeg4 -pix_fmt yuv420p \"" +
         srcVid + "\"";
+#ifdef _WIN32
+    genCmd = "\"" + genCmd + "\"";
+#endif
     if (std::system(genCmd.c_str()) != 0 || !fs::exists(srcVid, ec)) {
         std::cerr << "[SMOKE] Bundled FFmpeg failed to generate test video (" << ffmpegBin << ").\n";
         return 16;

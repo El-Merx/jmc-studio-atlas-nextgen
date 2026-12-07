@@ -6,7 +6,7 @@ Build/test: `cmake -S . -B /tmp/b -G Ninja -DCMAKE_CXX_FLAGS="-fsanitize=address
 Forbidden: any legacy ATLAS engine reference. Single final installer `JMCStudioAtlas_NEXTGEN_Setup_x64.exe` only.
 
 ## Findings status (✔ fixed+tested, ◐ partial, ✘ pending)
-CRIT: 01✘ 02✘ 03✘ 04✘ 05◐ 06✔ 07◐(scanner: TSV escape, no-shell runner w/ 8s timeout, no inner-DLL rescan; host features pending) 08✘ 09✘ 10✔(paths; UI error msg)
+CRIT: 01✘ 02✘ 03✔(JSON v2 + legacy TSV reader; bit-exact reload test; autosave/recovery UI pending) 04✘ 05◐ 06✔ 07◐ 08✘ 09✘ 10✔
 HIGH: 01✘ 02✘ 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample; UI import button pending) 06✘ 07✘ 08✘ 09✘ 10✘
 MED: 01✔ 02✔ 03✘ 04✘ 05✘ 06◐   LOW: 01✘ 02✘ 03✘ 04✘
 
@@ -25,3 +25,7 @@ Commit CRIT-05/06; then CRIT-10 platform paths, MED-02 atomics, MED-06 no-shell 
 ## Update (batch 2)
 Tests added+passing (Linux): bus_pdc_parallel_alignment, limiter_true_lookahead, audio_import_formats (flac/mp3 verified via ffmpeg CLI encoder), count_in_monitoring_exact_transition. Suite 22/22 before batch 2.
 Next: CRIT-03 JSON persistence (AudioClip.sourceOffsetFrames field added), then CRIT-08 exporter, CRIT-02 libav decoder, CRIT-01/04 capture, CRIT-07 host, CRIT-09 UI, installer.
+
+## Update (batch 3)
+CRIT-03 done: engine/project JSON v2 (third_party/nlohmann), controller save/load via off-RT graph build + adoptContentFrom, missingMedia/warnings report. test_full_project_persistence PASS (maxDiff=0). Reference session already contains 4 video clips.
+Next: CRIT-08 exporter (libavformat/libavcodec in-process), CRIT-02 persistent decoder, then CRIT-01/04.

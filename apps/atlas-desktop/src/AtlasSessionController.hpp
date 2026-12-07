@@ -121,6 +121,7 @@ public:
     project::ProjectMetadata& metadata() noexcept { return meta_; }
 
     [[nodiscard]] LatencyBreakdown currentLatency() const noexcept;
+    [[nodiscard]] const project::ProjectMetadata& lastLoadReport() const noexcept { return lastLoadReport_; }
     [[nodiscard]] audio::IAudioBackend* audioBackend() noexcept { return backend_.get(); }
     [[nodiscard]] bool isAudioOpen() const noexcept { return backend_ != nullptr; }
     [[nodiscard]] bool isPlaying() const noexcept { return clock_.isRunning(); }
@@ -138,6 +139,10 @@ private:
     vst3::PluginRegistry pluginRegistry_;
     video::VideoCompositor videoCompositor_;
     std::vector<video::VideoClipTrack> videoClips_;
+    video::AspectRatioMode canvasAspect_{};
+    video::LayoutTemplate canvasLayout_{};
+    video::PreviewQuality canvasPreview_{};
+    project::ProjectMetadata lastLoadReport_;
 
     std::array<std::unique_ptr<video::LiveCameraCapture>, video::VideoCompositor::kMaxSimultaneousTakes> liveCameras_;
     std::array<video::VideoFrameRGBA, video::VideoCompositor::kMaxSimultaneousTakes> decodedSlotFrames_;

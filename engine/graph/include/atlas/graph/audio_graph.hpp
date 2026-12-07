@@ -149,6 +149,20 @@ public:
     /// When true (count-in), recorded clips and MIDI sequences are silent; live input monitoring stays active.
     void setMonitorOnly(bool on) noexcept { monitorOnly_.store(on, std::memory_order_release); }
 
+    /// Replaces ALL content with `other`'s (project load). `other` was built off the RT thread, so the
+    /// RT callback is only stalled for the pointer swap + prepare, not for plugin DLL loading.
+    void adoptContentFrom(AudioGraph& other) {
+        auto guard = beginStructuralMutation();
+        tracks_ = std::move(other.tracks_);
+        buses_ = std::move(other.buses_);
+        masterInserts_ = std::move(other.masterInserts_);
+        masterVolumeAutomation_ = std::move(other.masterVolumeAutomation_);
+        masterGain_.store(other.masterGain_.load(std::memory_order_acquire), std::memory_order_release);
+        bpm_.store(other.bpm_.load(std::memory_order_acquire), std::memory_order_release);
+        totalLatencySamples_ = 0;
+        if (sampleRate_ > 0.0 && maxBlockSize_ > 0) prepare(sampleRate_, maxBlockSize_, maxPdcSamples_);
+    }
+
     size_t addTrack(std::string name);
     TrackNode& track(size_t index) { return tracks_.at(index); }
     [[nodiscard]] const TrackNode& track(size_t index) const { return tracks_.at(index); }
@@ -168,6 +182,8 @@ public:
 
     void addMasterInsert(std::shared_ptr<dsp::IAudioProcessor> proc);
     void setMasterGainLinear(float gain) noexcept { masterGain_.store(gain, std::memory_order_release); }
+    [[nodiscard]] const std::vector<std::shared_ptr<dsp::IAudioProcessor>>& masterInserts() const noexcept { return masterInserts_; }
+    [[nodiscard]] float masterGainLinear() const noexcept { return masterGain_.load(std::memory_order_acquire); }
     AutomationLane& masterVolumeAutomation() noexcept { return masterVolumeAutomation_; }
     [[nodiscard]] const AutomationLane& masterVolumeAutomation() const noexcept { return masterVolumeAutomation_; }
 

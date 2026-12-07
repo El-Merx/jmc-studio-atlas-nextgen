@@ -128,7 +128,8 @@ atlas_apply_warnings(atlas_graph)
 add_library(atlas_project STATIC
     engine/project/src/project_serializer.cpp
 )
-target_include_directories(atlas_project PUBLIC engine/project/include)
+target_include_directories(atlas_project PUBLIC engine/project/include engine/video/include)
+target_include_directories(atlas_project SYSTEM PRIVATE third_party)
 target_link_libraries(atlas_project PUBLIC atlas_graph atlas_vst3 atlas_dsp atlas_midi atlas_core)
 atlas_apply_warnings(atlas_project)
 
@@ -292,6 +293,7 @@ if (ATLAS_BUILD_TESTS)
         test_unified_mp4_end_to_end
         test_mono_isolation_and_offline_block_restore
         test_bus_pdc_parallel_alignment
+        test_full_project_persistence
         test_count_in_monitoring_exact_transition
         test_limiter_true_lookahead
         test_audio_import_formats

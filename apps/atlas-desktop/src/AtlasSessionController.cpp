@@ -472,22 +472,35 @@ void AtlasSessionController::createReferenceSession() {
 }
 
 bool AtlasSessionController::saveProject(const std::string& path) {
-    return project::saveProjectAtomic(path, meta_, graph_);
+    project::ProjectMetadata m = meta_;
+    m.videoClips = videoClips_;
+    m.aspectMode = static_cast<int>(canvasAspect_);
+    m.layoutTemplate = static_cast<int>(canvasLayout_);
+    m.previewQuality = static_cast<int>(canvasPreview_);
+    return project::saveProjectAtomic(path, m, graph_);
 }
 
 bool AtlasSessionController::loadProject(const std::string& path) {
-    auto guard = graph_.beginStructuralMutation();
+    // Build the new graph OFF the audio thread (plugin DLL loading, WAV decoding), then swap.
+    graph::AudioGraph fresh;
     project::ProjectMetadata m;
-    graph_.clear();
-    if (!project::loadProject(path, m, graph_)) return false;
+    if (!project::loadProject(path, m, fresh)) return false;
+    graph_.adoptContentFrom(fresh);
     meta_ = m;
-    graph_.prepare(meta_.sampleRate, meta_.bufferSize);
+    meta_.videoClips.clear();
+    videoClips_ = m.videoClips;
+    canvasAspect_ = static_cast<video::AspectRatioMode>(m.aspectMode);
+    canvasLayout_ = static_cast<video::LayoutTemplate>(m.layoutTemplate);
+    canvasPreview_ = static_cast<video::PreviewQuality>(m.previewQuality);
+    videoCompositor_.setCanvas(canvasAspect_, canvasLayout_, canvasPreview_);
+    lastLoadReport_ = std::move(m);
     return true;
 }
 
 void AtlasSessionController::setVideoSettings(video::AspectRatioMode aspect,
                                               video::LayoutTemplate tpl,
                                               video::PreviewQuality preview) {
+    canvasAspect_ = aspect; canvasLayout_ = tpl; canvasPreview_ = preview;
     videoCompositor_.setCanvas(aspect, tpl, preview);
 }
 

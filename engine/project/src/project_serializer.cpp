@@ -4,6 +4,8 @@
 #include "atlas/midi/builtin_instruments.hpp"
 #include "atlas/vst3/vst3_host.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -55,95 +57,7 @@ std::vector<uint8_t> hexToBytes(const std::string& hex) {
 }
 } // namespace
 
-bool saveProjectAtomic(const std::string& projectPath,
-                       const ProjectMetadata& meta,
-                       const graph::AudioGraph& graph) {
-    const std::string tmpPath = projectPath + ".tmp";
-    {
-        std::ofstream out(tmpPath, std::ios::trunc);
-        if (!out.is_open()) return false;
-
-        out << "ATLAS_PROJECT\t" << meta.version << "\n";
-        out << "META\t" << meta.projectName << "\t" << meta.sampleRate << "\t"
-            << meta.bufferSize << "\t" << meta.bpm << "\t"
-            << meta.timeSigNum << "\t" << meta.timeSigDen << "\n";
-
-        for (size_t i = 0; i < graph.trackCount(); ++i) {
-            const auto& t = graph.track(i);
-            out << "TRACK\t" << t.name << "\t" << t.gainLinear << "\t" << t.pan << "\t"
-                << (t.mute ? 1 : 0) << "\t" << (t.solo ? 1 : 0) << "\t"
-                << (t.inputMonitoring ? 1 : 0) << "\t" << (t.isBackingTrack ? 1 : 0) << "\t"
-                << t.inputChannelOffset << "\t" << t.recordChannels << "\n";
-
-            for (const auto& pt : t.volumeAutomation.points()) {
-                out << "AUTO_VOL\t" << i << "\t" << pt.samplePos << "\t" << pt.value << "\t"
-                    << static_cast<uint32_t>(pt.curve) << "\n";
-            }
-            for (const auto& pt : t.panAutomation.points()) {
-                out << "AUTO_PAN\t" << i << "\t" << pt.samplePos << "\t" << pt.value << "\t"
-                    << static_cast<uint32_t>(pt.curve) << "\n";
-            }
-            for (const auto& ac : t.clips) {
-                if (!ac.sourceFilePath.empty()) {
-                    out << "AUDIOCLIP\t" << i << "\t" << ac.timelineStart << "\t"
-                        << ac.channels << "\t" << ac.sourceFilePath << "\n";
-                }
-            }
-            for (const auto& mc : t.midiClips) {
-                out << "MIDICLIP\t" << i << "\t" << mc.name << "\t" << mc.timelineStartSample << "\t" << mc.ppq << "\n";
-                for (const auto& n : mc.notes) {
-                    out << "NOTE\t" << i << "\t" << n.startTick << "\t" << n.durationTicks << "\t"
-                        << static_cast<int>(n.pitch) << "\t" << static_cast<int>(n.velocity) << "\t"
-                        << static_cast<int>(n.channel) << "\n";
-                }
-            }
-            if (t.instrument) {
-                if (auto vst = std::dynamic_pointer_cast<vst3::Vst3PluginInstance>(t.instrument)) {
-                    const std::string hexState = bytesToHex(vst->saveState());
-                    out << "VST3_INST\t" << i << "\t" << vst->bundlePath() << "\t"
-                        << vst->classUidHex() << "\t" << (vst->isBypassed() ? 1 : 0) << "\t"
-                        << hexState << "\n";
-                } else {
-                    out << "INST\t" << i << "\t" << t.instrument->name() << "\t"
-                        << (t.instrument->isBypassed() ? 1 : 0) << "\n";
-                }
-            }
-            for (size_t fxIdx = 0; fxIdx < t.inserts.size(); ++fxIdx) {
-                const auto& fx = t.inserts[fxIdx];
-                if (!fx) continue;
-                if (auto vst = std::dynamic_pointer_cast<vst3::Vst3PluginInstance>(fx)) {
-                    const std::string hexState = bytesToHex(vst->saveState());
-                    out << "VST3_FX\t" << i << "\t" << vst->bundlePath() << "\t"
-                        << vst->classUidHex() << "\t" << (vst->isBypassed() ? 1 : 0) << "\t"
-                        << hexState << "\n";
-                } else {
-                    out << "FX\t" << i << "\t" << fx->name() << "\t" << (fx->isBypassed() ? 1 : 0);
-                    const uint32_t pCount = fx->getParameterCount();
-                    out << "\t" << pCount;
-                    for (uint32_t p = 0; p < pCount; ++p) {
-                        out << "\t" << fx->getParameterNormalized(p);
-                    }
-                    out << "\n";
-                }
-            }
-        }
-
-        out.flush();
-        if (!out.good()) return false;
-    }
-
-    std::error_code ec;
-    fs::rename(tmpPath, projectPath, ec);
-    if (ec) {
-        // Fallback on Windows if destination exists
-        fs::remove(projectPath, ec);
-        ec.clear();
-        fs::rename(tmpPath, projectPath, ec);
-    }
-    return !ec;
-}
-
-bool loadProject(const std::string& projectPath,
+static bool loadProjectLegacyTsv(const std::string& projectPath,
                  ProjectMetadata& outMeta,
                  graph::AudioGraph& outGraph) {
     std::ifstream in(projectPath);
@@ -226,8 +140,8 @@ bool loadProject(const std::string& projectPath,
             const size_t tid = static_cast<size_t>(std::stoull(c[1]));
             if (tid < outGraph.trackCount()) {
                 std::shared_ptr<dsp::IAudioProcessor> inst;
-                if (c[2] == "Atlas Piano") inst = std::make_shared<midi::AtlasPianoInstrument>();
-                else if (c[2] == "Atlas Drums") inst = std::make_shared<midi::AtlasDrumInstrument>();
+                if (c[2] == "Atlas Piano" || c[2] == "ATLAS Piano (Built-in)") inst = std::make_shared<midi::AtlasPianoInstrument>();
+                else if (c[2] == "Atlas Drums" || c[2] == "ATLAS Drums (Built-in)") inst = std::make_shared<midi::AtlasDrumInstrument>();
                 if (inst) {
                     inst->setBypassed(c[3] == "1");
                     outGraph.track(tid).instrument = std::move(inst);
@@ -281,6 +195,274 @@ bool loadProject(const std::string& projectPath,
     }
 
     return true;
+}
+
+
+namespace {
+using json = nlohmann::json;
+
+json automationToJson(const graph::AutomationLane& lane) {
+    json a = json::array();
+    for (const auto& p : lane.points()) a.push_back({{"pos", p.samplePos}, {"v", p.value}, {"curve", static_cast<uint32_t>(p.curve)}});
+    return a;
+}
+void automationFromJson(const json& a, graph::AutomationLane& lane) {
+    if (!a.is_array()) return;
+    for (const auto& p : a) lane.addPoint(p.value("pos", int64_t{0}), p.value("v", 0.0f), static_cast<graph::AutomationCurve>(p.value("curve", 0u)));
+}
+
+json procToJson(const std::shared_ptr<dsp::IAudioProcessor>& p) {
+    json j;
+    j["name"] = std::string(p->name());
+    j["bypassed"] = p->isBypassed();
+    if (auto v = std::dynamic_pointer_cast<vst3::Vst3PluginInstance>(p)) {
+        j["kind"] = "vst3";
+        j["bundle"] = v->bundlePath();
+        j["uid"] = v->classUidHex();
+        j["state"] = bytesToHex(v->saveState());
+    } else {
+        j["kind"] = "native";
+        json params = json::array();
+        for (uint32_t i = 0; i < p->getParameterCount(); ++i) params.push_back(p->getParameterNormalized(i));
+        j["params"] = params;
+    }
+    return j;
+}
+
+std::shared_ptr<dsp::IAudioProcessor> procFromJson(const json& j, ProjectMetadata& meta, const std::string& where) {
+    const std::string kind = j.value("kind", "native");
+    const std::string name = j.value("name", "");
+    std::shared_ptr<dsp::IAudioProcessor> p;
+    if (kind == "vst3") {
+        auto v = std::make_shared<vst3::Vst3PluginInstance>();
+        if (!v->load(j.value("bundle", ""), j.value("uid", ""))) {
+            meta.warnings.push_back(where + ": VST3 no disponible: " + j.value("bundle", "") + " (" + v->lastError() + ")");
+            return nullptr;
+        }
+        const std::string st = j.value("state", "");
+        if (!st.empty()) v->loadState(hexToBytes(st));
+        p = v;
+    } else if (name == "ATLAS Piano (Built-in)" || name == "Atlas Piano") p = std::make_shared<midi::AtlasPianoInstrument>();
+    else if (name == "ATLAS Drums (Built-in)" || name == "Atlas Drums") p = std::make_shared<midi::AtlasDrumInstrument>();
+    else if (name == "JMC Noise Gate") p = std::make_shared<dsp::NoiseGateProcessor>();
+    else if (name == "JMC De-Esser") p = std::make_shared<dsp::DeEsserProcessor>();
+    else if (name == "JMC Parametric EQ") p = std::make_shared<dsp::ParametricEqProcessor>();
+    else if (name == "JMC Compressor") p = std::make_shared<dsp::CompressorProcessor>();
+    else if (name == "JMC Delay") p = std::make_shared<dsp::DelayProcessor>();
+    else if (name == "JMC Reverb") p = std::make_shared<dsp::ReverbProcessor>();
+    else if (name == "JMC Limiter") p = std::make_shared<dsp::LimiterProcessor>(64);
+    if (!p) { meta.warnings.push_back(where + ": procesador desconocido '" + name + "'"); return nullptr; }
+    if (kind != "vst3" && j.contains("params")) {
+        uint32_t i = 0;
+        for (const auto& v : j["params"]) p->setParameterNormalized(i++, v.get<double>());
+    }
+    p->setBypassed(j.value("bypassed", false));
+    return p;
+}
+
+json videoClipToJson(const video::VideoClipTrack& c) {
+    return {{"name", c.name}, {"source", c.sourcePath}, {"proxy", c.proxyPath}, {"slot", c.slotIndex},
+            {"start", c.timelineStartSec}, {"duration", c.durationSec}, {"fps", c.sourceFps}, {"visible", c.visible},
+            {"transform", {{"cl", c.transform.cropLeft}, {"cr", c.transform.cropRight}, {"ct", c.transform.cropTop},
+                           {"cb", c.transform.cropBottom}, {"x", c.transform.posX}, {"y", c.transform.posY}, {"scale", c.transform.scale}}},
+            {"color", {{"exposure", c.color.exposure}, {"contrast", c.color.contrast}, {"saturation", c.color.saturation},
+                       {"temperature", c.color.temperature}, {"brightness", c.color.brightness}}},
+            {"calibration", {{"offsetMs", c.calibration.offsetMs}, {"driftPpm", c.calibration.driftPpm}}}};
+}
+video::VideoClipTrack videoClipFromJson(const json& j) {
+    video::VideoClipTrack c;
+    c.name = j.value("name", ""); c.sourcePath = j.value("source", ""); c.proxyPath = j.value("proxy", "");
+    c.slotIndex = j.value("slot", 0u); c.timelineStartSec = j.value("start", 0.0); c.durationSec = j.value("duration", 0.0);
+    c.sourceFps = j.value("fps", 30.0); c.visible = j.value("visible", true);
+    const json t = j.value("transform", json::object());
+    c.transform = {t.value("cl", 0.0f), t.value("cr", 0.0f), t.value("ct", 0.0f), t.value("cb", 0.0f),
+                   t.value("x", 0.0f), t.value("y", 0.0f), t.value("scale", 1.0f)};
+    const json k = j.value("color", json::object());
+    c.color = {k.value("exposure", 0.0f), k.value("contrast", 1.0f), k.value("saturation", 1.0f),
+               k.value("temperature", 0.0f), k.value("brightness", 0.0f)};
+    const json cal = j.value("calibration", json::object());
+    c.calibration = {cal.value("offsetMs", 0.0), cal.value("driftPpm", 0.0)};
+    return c;
+}
+
+bool loadProjectJson(const std::string& path, ProjectMetadata& meta, graph::AudioGraph& g) {
+    std::ifstream in(path);
+    if (!in.is_open()) return false;
+    json doc = json::parse(in, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object() || doc.value("format", "") != "atlasproj") return false;
+
+    const json m = doc.value("meta", json::object());
+    meta.projectName = m.value("name", meta.projectName);
+    meta.version = doc.value("version", "2.0");
+    meta.sampleRate = m.value("sampleRate", 48000.0);
+    meta.bufferSize = m.value("bufferSize", 256u);
+    meta.bpm = m.value("bpm", 120.0);
+    meta.timeSigNum = m.value("timeSigNum", 4u);
+    meta.timeSigDen = m.value("timeSigDen", 4u);
+    meta.aspectMode = m.value("aspectMode", 0);
+    meta.layoutTemplate = m.value("layoutTemplate", 0);
+    meta.previewQuality = m.value("previewQuality", 0);
+    g.setBpm(meta.bpm);
+
+    for (const auto& tj : doc.value("tracks", json::array())) {
+        const size_t id = g.addTrack(tj.value("name", "Track"));
+        auto& t = g.track(id);
+        const std::string where = "Pista " + std::to_string(id + 1);
+        t.gainLinear = tj.value("gain", 1.0f); t.pan = tj.value("pan", 0.0f);
+        t.mute = tj.value("mute", false); t.solo = tj.value("solo", false);
+        t.recordArmed = tj.value("armed", false); t.inputMonitoring = tj.value("monitor", false);
+        t.isBackingTrack = tj.value("backing", false);
+        t.inputChannelOffset = static_cast<ChannelCount>(tj.value("inputOffset", 0u));
+        t.recordChannels = static_cast<uint16_t>(tj.value("recordChannels", 1u));
+        automationFromJson(tj.value("volAuto", json::array()), t.volumeAutomation);
+        automationFromJson(tj.value("panAuto", json::array()), t.panAutomation);
+        for (const auto& cj : tj.value("audioClips", json::array())) {
+            graph::AudioClip clip;
+            const std::string src = cj.value("source", "");
+            const SamplePos off = cj.value("sourceOffset", int64_t{0});
+            const SamplePos start = cj.value("start", int64_t{0});
+            if (!core::loadRecordedTakeAsClip(src, start, static_cast<uint32_t>(off), clip)) {
+                // Non-destructive: keep the clip entry (path + offsets) so it can be relinked later.
+                clip = graph::AudioClip{};
+                clip.timelineStart = start;
+                clip.sourceFilePath = src;
+                clip.sourceOffsetFrames = off;
+                clip.channels = static_cast<ChannelCount>(cj.value("channels", 2u));
+                meta.missingMedia.push_back(src);
+            }
+            t.clips.push_back(std::move(clip));
+        }
+        for (const auto& mj : tj.value("midiClips", json::array())) {
+            midi::MidiClip mc;
+            mc.name = mj.value("name", "MIDI");
+            mc.timelineStartSample = mj.value("start", int64_t{0});
+            mc.ppq = static_cast<uint16_t>(mj.value("ppq", 480u));
+            for (const auto& n : mj.value("notes", json::array()))
+                mc.addNote(n[0].get<int64_t>(), n[1].get<int64_t>(), static_cast<uint8_t>(n[2].get<int>()),
+                           static_cast<uint8_t>(n[3].get<int>()), static_cast<uint8_t>(n[4].get<int>()));
+            for (const auto& c : mj.value("cc", json::array()))
+                mc.ccEvents.push_back({c[0].get<int64_t>(), static_cast<uint8_t>(c[1].get<int>()),
+                                       static_cast<uint8_t>(c[2].get<int>()), static_cast<uint8_t>(c[3].get<int>())});
+            t.midiClips.push_back(std::move(mc));
+        }
+        if (tj.contains("instrument") && !tj["instrument"].is_null())
+            t.instrument = procFromJson(tj["instrument"], meta, where + " instrumento");
+        for (const auto& ij : tj.value("inserts", json::array()))
+            if (auto p = procFromJson(ij, meta, where + " insert")) t.inserts.push_back(std::move(p));
+        for (const auto& sj : tj.value("sends", json::array()))
+            t.sends.push_back({sj.value("bus", size_t{0}), sj.value("level", 0.5f), sj.value("pre", false)});
+    }
+    for (const auto& bj : doc.value("buses", json::array())) {
+        const size_t id = g.addBus(bj.value("name", "Bus"));
+        auto& b = g.bus(id);
+        b.gainLinear = bj.value("gain", 1.0f); b.pan = bj.value("pan", 0.0f);
+        b.mute = bj.value("mute", false); b.solo = bj.value("solo", false);
+        for (const auto& ij : bj.value("inserts", json::array()))
+            if (auto p = procFromJson(ij, meta, "Bus " + std::to_string(id + 1))) b.inserts.push_back(std::move(p));
+    }
+    const json ms = doc.value("master", json::object());
+    g.setMasterGainLinear(ms.value("gain", 1.0f));
+    automationFromJson(ms.value("auto", json::array()), g.masterVolumeAutomation());
+    for (const auto& ij : ms.value("inserts", json::array()))
+        if (auto p = procFromJson(ij, meta, "Master")) g.addMasterInsert(std::move(p));
+
+    meta.videoClips.clear();
+    for (const auto& vj : doc.value("video", json::array())) {
+        auto vc = videoClipFromJson(vj);
+        if (!vc.sourcePath.empty() && !fs::exists(vc.sourcePath)) meta.missingMedia.push_back(vc.sourcePath);
+        meta.videoClips.push_back(std::move(vc));
+    }
+    return true;
+}
+} // namespace
+
+bool saveProjectAtomic(const std::string& projectPath, const ProjectMetadata& meta, const graph::AudioGraph& g) {
+    using json = nlohmann::json;
+    json doc;
+    doc["format"] = "atlasproj";
+    doc["version"] = "2.0";
+    doc["meta"] = {{"name", meta.projectName}, {"sampleRate", meta.sampleRate}, {"bufferSize", meta.bufferSize},
+                   {"bpm", meta.bpm}, {"timeSigNum", meta.timeSigNum}, {"timeSigDen", meta.timeSigDen},
+                   {"aspectMode", meta.aspectMode}, {"layoutTemplate", meta.layoutTemplate},
+                   {"previewQuality", meta.previewQuality}};
+    json tracks = json::array();
+    for (size_t i = 0; i < g.trackCount(); ++i) {
+        const auto& t = g.track(i);
+        json tj = {{"name", t.name}, {"gain", t.gainLinear.load()}, {"pan", t.pan.load()}, {"mute", t.mute.load()},
+                   {"solo", t.solo.load()}, {"armed", t.recordArmed.load()}, {"monitor", t.inputMonitoring.load()},
+                   {"backing", t.isBackingTrack}, {"inputOffset", t.inputChannelOffset},
+                   {"recordChannels", t.recordChannels}, {"volAuto", automationToJson(t.volumeAutomation)},
+                   {"panAuto", automationToJson(t.panAutomation)}};
+        json acs = json::array();
+        for (const auto& c : t.clips)
+            acs.push_back({{"source", c.sourceFilePath}, {"start", c.timelineStart}, {"sourceOffset", c.sourceOffsetFrames},
+                           {"channels", c.channels}, {"length", c.lengthFrames()}});
+        tj["audioClips"] = acs;
+        json mcs = json::array();
+        for (const auto& mc : t.midiClips) {
+            json notes = json::array(), cc = json::array();
+            for (const auto& n : mc.notes) notes.push_back({n.startTick, n.durationTicks, n.pitch, n.velocity, n.channel});
+            for (const auto& c : mc.ccEvents) cc.push_back({c.tick, c.channel, c.controller, c.value});
+            mcs.push_back({{"name", mc.name}, {"start", mc.timelineStartSample}, {"ppq", mc.ppq}, {"notes", notes}, {"cc", cc}});
+        }
+        tj["midiClips"] = mcs;
+        tj["instrument"] = t.instrument ? procToJson(t.instrument) : json(nullptr);
+        json ins = json::array();
+        for (const auto& p : t.inserts) if (p) ins.push_back(procToJson(p));
+        tj["inserts"] = ins;
+        json snd = json::array();
+        for (const auto& s : t.sends) snd.push_back({{"bus", s.targetBusIndex}, {"level", s.sendGainLinear}, {"pre", s.preFader}});
+        tj["sends"] = snd;
+        tracks.push_back(std::move(tj));
+    }
+    doc["tracks"] = tracks;
+    json buses = json::array();
+    auto& gm = const_cast<graph::AudioGraph&>(g);
+    for (size_t i = 0; i < g.busCount(); ++i) {
+        const auto& b = gm.bus(i);
+        json ins = json::array();
+        for (const auto& p : b.inserts) if (p) ins.push_back(procToJson(p));
+        buses.push_back({{"name", b.name}, {"gain", b.gainLinear.load()}, {"pan", b.pan.load()},
+                         {"mute", b.mute.load()}, {"solo", b.solo.load()}, {"inserts", ins}});
+    }
+    doc["buses"] = buses;
+    json minserts = json::array();
+    for (const auto& p : g.masterInserts()) if (p) minserts.push_back(procToJson(p));
+    doc["master"] = {{"gain", g.masterGainLinear()}, {"auto", automationToJson(g.masterVolumeAutomation())}, {"inserts", minserts}};
+    json vids = json::array();
+    for (const auto& v : meta.videoClips) vids.push_back(videoClipToJson(v));
+    doc["video"] = vids;
+
+    const std::string tmpPath = projectPath + ".tmp";
+    {
+        std::ofstream out(tmpPath, std::ios::trunc | std::ios::binary);
+        if (!out.is_open()) return false;
+        out << doc.dump(1);
+        out.flush();
+        if (!out.good()) return false;
+    }
+    std::error_code ec;
+    fs::rename(tmpPath, projectPath, ec);
+    if (ec) {
+        fs::remove(projectPath, ec);
+        ec.clear();
+        fs::rename(tmpPath, projectPath, ec);
+    }
+    return !ec;
+}
+
+bool loadProject(const std::string& projectPath, ProjectMetadata& outMeta, graph::AudioGraph& outGraph) {
+    {
+        std::ifstream in(projectPath);
+        if (!in.is_open()) return false;
+        int c = in.peek();
+        while (c == ' ' || c == '\n' || c == '\r' || c == '\t') { in.get(); c = in.peek(); }
+        if (c == '{') {
+            in.close();
+            return loadProjectJson(projectPath, outMeta, outGraph);
+        }
+    }
+    return loadProjectLegacyTsv(projectPath, outMeta, outGraph);
 }
 
 } // namespace atlas::project

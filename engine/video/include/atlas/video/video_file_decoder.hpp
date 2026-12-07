@@ -19,16 +19,15 @@ struct VideoFileMetadata {
     std::string audioCodec;
 };
 
-/// Resolves a bundled multimedia binary (e.g. "ffmpeg" / "ffprobe") next to the executable first,
-/// falling back to PATH so end users never need FFmpeg pre-installed.
+/// Resolves a bundled multimedia binary (kept only for external test helpers; runtime uses libav C API).
 [[nodiscard]] std::string resolveBundledToolPath(const std::string& toolName);
 
-/// Probes a real video/audio file using ffprobe.
+/// Probes a real video/audio file in-process via libavformat.
 [[nodiscard]] VideoFileMetadata probeVideoFile(const std::string& filePath,
                                                const std::string& ffprobeExe = "");
 
 /// Decodes a single real RGBA frame from `filePath` at `timestampSec` scaled to (targetW x targetH)
-/// via a streaming pipe (zero temporary files on disk).
+/// using a pooled persistent libav decoder (zero subprocesses, zero temporary files).
 bool decodeVideoFrameAt(const std::string& filePath,
                         double timestampSec,
                         uint32_t targetW,
@@ -36,21 +35,23 @@ bool decodeVideoFrameAt(const std::string& filePath,
                         VideoFrameRGBA& outFrame,
                         const std::string& ffmpegExe = "");
 
-/// Generates a real proxy video file on disk without modifying the original source file.
+/// Generates a real proxy video file on disk in-process without modifying the original source file.
 bool generateVideoProxy(const std::string& srcPath,
                         const std::string& proxyOutPath,
                         uint32_t proxyWidth = 640,
                         uint32_t proxyHeight = 360,
                         const std::string& ffmpegExe = "");
 
-/// Extracts the audio stream of an MP4/video file to a 32-bit float stereo WAV for verification/import.
+/// Extracts the audio stream of an MP4/video file to a 32-bit float stereo WAV in-process via libav/swresample.
 bool extractAudioToWav(const std::string& videoPath,
                        const std::string& outWavPath,
                        uint32_t sampleRate = 48000,
                        const std::string& ffmpegExe = "");
 
-/// Real Windows Media Foundation live camera capture (physical webcams, OBS Virtual Camera, SCRCPY).
-/// On Linux/headless CI, reports unavailable cleanly without crashing.
+/// Live video capture supporting:
+/// 1) Windows Media Foundation cameras & OBS Virtual Camera (negotiating native size/FPS, RGB32/NV12/YUY2 + IMF2DBuffer stride).
+/// 2) Win32 window capture (`"hwnd:<hex>"`) for direct SCRCPY window capture without virtual-cam drivers.
+/// 3) Deterministic synthetic test cameras (`"synthetic:<name>"`) for automated cross-platform CI verification.
 class LiveCameraCapture {
 public:
     LiveCameraCapture();
@@ -59,11 +60,19 @@ public:
     LiveCameraCapture(const LiveCameraCapture&) = delete;
     LiveCameraCapture& operator=(const LiveCameraCapture&) = delete;
 
-    bool open(const std::string& deviceSymbolicLink, uint32_t targetWidth = 1280, uint32_t targetHeight = 720);
+    bool open(const std::string& deviceSymbolicLink,
+              uint32_t targetWidth = 1280,
+              uint32_t targetHeight = 720,
+              double targetFps = 30.0);
     bool readFrame(VideoFrameRGBA& outFrame);
     void close();
 
     [[nodiscard]] bool isOpen() const noexcept;
+    [[nodiscard]] bool isDeviceLost() const noexcept;
+    [[nodiscard]] uint32_t actualWidth() const noexcept;
+    [[nodiscard]] uint32_t actualHeight() const noexcept;
+    [[nodiscard]] double actualFps() const noexcept;
+    [[nodiscard]] const std::string& deviceId() const noexcept;
 
 private:
     struct Impl;

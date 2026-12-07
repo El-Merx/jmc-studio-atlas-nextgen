@@ -91,8 +91,15 @@ private:
     std::vector<T> buffer_;
     size_t mask_{0};
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure was padded due to alignment specifier (intentional false-sharing avoidance)
+#endif
     alignas(64) std::atomic<size_t> writeIndex_{0};
     alignas(64) std::atomic<size_t> readIndex_{0};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 };
 
 } // namespace atlas::core

@@ -6,9 +6,9 @@ Build/test: `cmake -S . -B /tmp/b -G Ninja -DCMAKE_CXX_FLAGS="-fsanitize=address
 Forbidden: any legacy ATLAS engine reference. Single final installer `JMCStudioAtlas_NEXTGEN_Setup_x64.exe` only.
 
 ## Findings status (✔ fixed+tested, ◐ partial, ✘ pending)
-CRIT: 01✘ 02✘ 03✔ 04✘ 05◐ 06✔ 07◐ 08✔(in-process libav MP4, tail preserved, test PASS; Windows HW encoders unverified) 09✘ 10✔
-HIGH: 01✘ 02✘ 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample; UI import button pending) 06✘ 07✘ 08✔(streaming WAV + realtime bounce flag) 09✘ 10✘
-MED: 01✔ 02✔ 03✘ 04✘ 05✘ 06◐   LOW: 01✘ 02✘ 03✘ 04✘
+CRIT: 01✔ 02✔ 03✔ 04✔(UI slot cam combo in Phase 5) 05◐ 06✔ 07◐ 08✔(in-process libav MP4, tail preserved, test PASS; Windows HW encoders unverified) 09✘ 10✔
+HIGH: 01✔(D3D11 HLSL + tiled CPU; Qt GPU viewport in Phase 5) 02✘ 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample; UI import button pending) 06✘ 07✘ 08✔(streaming WAV + realtime bounce flag) 09✘ 10✘
+MED: 01✔ 02✔ 03✔(engine+persist done; UI sliders in Phase 5) 04✘ 05◐(proxiesDir done; async UI workers in Phase 5) 06◐   LOW: 01◐ 02✔ 03✘ 04✘
 
 ## Phases
 Phase 0 (safety/paths/hygiene): in progress. Phase 1..6: pending (see roadmap in prior plan: audio engine, VST3, video/AV record, persistence/export, CANVAS UI, E2E+installer).
@@ -37,3 +37,12 @@ CRIT-08/HIGH-08 done: engine/video/av_mp4_writer.* (libav C API, encoder chain n
 CRIT-02/HIGH-01(partial)/MED-03(partial)/MED-05: `PersistentVideoDecoder` (libav, persistent contexts, async worker + 8-frame cache, seek only on jumps, D3D11VA w/ SW fallback [HW path unverified: physical], rotation) replaces ffmpeg/ffprobe subprocesses in decode/probe/proxy/audio-extract; controller uses per-slot async decoders for preview, sync decoders for export; preview refreshed at ~30 Hz during play/rec. test_persistent_video_decoder PASS (8 async, synthetic). CTest 29/29 (Linux ASan+UBSan).
 Pending: GPU viewport/compositor honoring transforms, ResourceMonitor fixes, CRIT-01/04 capture+record, CRIT-07 host, HIGH-02/06/07, CRIT-05 rest, CRIT-09 UI, installer/CI, E2E+benchmarks.
 Next exact action: CRIT-01/04 VideoTakeRecorder + per-slot camera config.
+
+## Update (batch 6)
+CRIT-01/CRIT-04/MED-03/HIGH-01(engine)/LOW-02/LOW-01(partial):
+- `LiveFrameHub` + `VideoTakeRecorder` (video-only MP4 via libav, SampleClock-driven PTS, count-in aware) integrated into `AtlasSessionController::startRecording/stopRecording` with automatic clip insertion into `videoClips_[slot]`.
+- `LiveCameraCapture`: full MF native mode negotiation (`MF_MT_FRAME_SIZE`, `MF_MT_FRAME_RATE`, `HRESULT` checks), `RGB32`/`NV12`/`YUY2` + `IMF2DBuffer`/`MF_MT_DEFAULT_STRIDE` bottom-up stride handling, device-loss flag, Win32 `"hwnd:<hex>"` window capture for SCRCPY, and `"synthetic:<id>"` cross-platform CI test camera.
+- `VideoCompositor`: `slotIndex` routing, `posX`/`posY`/`scale`/`rotationDegrees` (persisted in JSON v2), multithreaded tiled CPU pool + Win32 Direct3D 11 HLSL hardware GPU compositor (`d3d11` + `d3dcompiler`).
+- `ResourceMonitor`: logical-core-normalized `% CPU`, DXGI VRAM, disk I/O MB/s, preview FPS, dropped video frames; proxies stored in `paths::proxiesDir()`.
+- `test_av_simultaneous_recording_and_transforms` + `test_video_compositor_and_sync` PASS under ASan+UBSan.
+Next exact action: Batch 7 — CRIT-07 complete commercial-grade VST3 host & scanner.

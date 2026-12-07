@@ -301,6 +301,7 @@ void AtlasSessionController::stop() {
 }
 
 bool AtlasSessionController::startRecording(uint32_t countInBars) {
+    if (isRecording()) return true;
     std::error_code ec;
     lastError_.clear();
     fs::create_directories(recordingDir_, ec);
@@ -308,61 +309,168 @@ bool AtlasSessionController::startRecording(uint32_t countInBars) {
         lastError_ = "No se puede crear la carpeta de grabación: " + recordingDir_;
         return false;
     }
-    ++takeCounter_;
 
-    std::vector<core::ArmedTrackSpec> armed;
+    std::vector<core::ArmedTrackSpec> armedAudio;
     for (size_t i = 0; i < graph_.trackCount(); ++i) {
         const auto& t = graph_.track(i);
         if (t.recordArmed) {
             core::ArmedTrackSpec spec;
             spec.trackIndex = i;
-            spec.wavPath = (fs::path(recordingDir_) /
-                ("atlas_take" + std::to_string(takeCounter_) + "_track" + std::to_string(i + 1) + ".wav")).string();
             spec.inputChannelStart = t.inputChannelOffset;
             spec.channelCount = (t.recordChannels >= 2) ? 2 : 1;
-            armed.push_back(spec);
+            armedAudio.push_back(spec);
         }
     }
-    if (armed.empty()) { lastError_ = "Arma al menos una pista en el Mezclador antes de grabar."; return false; }
 
-    const auto lat = currentLatency();
-    if (!recorder_.start(armed, static_cast<uint32_t>(meta_.sampleRate),
-                         clock_.position(), lat.totalRoundTripSamples())) {
+    std::vector<uint32_t> armedVideoSlots;
+    for (uint32_t s = 0; s < video::VideoCompositor::kMaxSimultaneousTakes; ++s) {
+        if (videoSlotArmed_[s] && liveCameras_[s] && liveCameras_[s]->isOpen() && liveCameraHubs_[s]) {
+            armedVideoSlots.push_back(s);
+        }
+    }
+
+    if (armedAudio.empty() && armedVideoSlots.empty()) {
+        lastError_ = "Arma al menos una pista de audio o conecta/arma una cámara antes de grabar.";
         return false;
     }
-    if (countInBars > 0) {
-        metronome_.startCountIn(countInBars, clock_.position());
+
+    ++takeCounter_;
+    for (auto& spec : armedAudio) {
+        spec.wavPath = (fs::path(recordingDir_) /
+            ("atlas_take" + std::to_string(takeCounter_) + "_track" + std::to_string(spec.trackIndex + 1) + ".wav")).string();
     }
+
+    const SamplePos recStartSample = clock_.position();
+    if (!armedAudio.empty()) {
+        const auto lat = currentLatency();
+        if (!recorder_.start(armedAudio, static_cast<uint32_t>(meta_.sampleRate),
+                             recStartSample, lat.totalRoundTripSamples())) {
+            lastError_ = "No se pudieron abrir los archivos WAV de grabación en: " + recordingDir_;
+            return false;
+        }
+    }
+
+    if (countInBars > 0 && audioActive_.load(std::memory_order_relaxed)) {
+        metronome_.startCountIn(countInBars, recStartSample);
+    }
+
+    videoRecordStartSample_ = recStartSample;
+    videoRecordWallStart_ = std::chrono::steady_clock::now();
+    lastRecordedVideoTakes_.clear();
+
+    bool startedAnyVideo = false;
+    for (uint32_t s : armedVideoSlots) {
+        const auto& cam = liveCameras_[s];
+        const uint32_t w = std::max<uint32_t>(160u, cam->actualWidth() & ~1u);
+        const uint32_t h = std::max<uint32_t>(90u, cam->actualHeight() & ~1u);
+        const uint32_t fpsInt = static_cast<uint32_t>(std::lround(std::clamp(cam->actualFps(), 1.0, 120.0)));
+        const std::string mp4Path = (fs::path(recordingDir_) /
+            ("atlas_take" + std::to_string(takeCounter_) + "_cam" + std::to_string(s + 1) + ".mp4")).string();
+
+        auto vrec = std::make_unique<video::VideoTakeRecorder>();
+        auto clockFn = [this]() -> double {
+            if (audioActive_.load(std::memory_order_relaxed)) {
+                if (metronome_.isInCountIn()) return -1.0;
+                const SamplePos cur = clock_.position();
+                if (cur < videoRecordStartSample_ || meta_.sampleRate <= 0.0) return 0.0;
+                return static_cast<double>(cur - videoRecordStartSample_) / meta_.sampleRate;
+            }
+            return std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - videoRecordWallStart_).count();
+        };
+
+        if (vrec->start(mp4Path, w, h, fpsInt, liveCameraHubs_[s].get(), std::move(clockFn), 8000000)) {
+            activeVideoTakePaths_[s] = mp4Path;
+            activeVideoTakeFps_[s] = static_cast<double>(fpsInt);
+            videoRecorders_[s] = std::move(vrec);
+            startedAnyVideo = true;
+        } else if (armedAudio.empty()) {
+            lastError_ = "No se pudo iniciar la grabación de video MP4 en: " + mp4Path;
+            return false;
+        }
+    }
+    anyVideoRecording_.store(startedAnyVideo, std::memory_order_release);
+
     clock_.setTransportState(core::TransportState::Recording);
     return true;
 }
 
 std::vector<core::RecordedTakeInfo> AtlasSessionController::stopRecording() {
-    if (!recorder_.isRecording()) {
+    const bool hadAudio = recorder_.isRecording();
+    const bool hadVideo = anyVideoRecording_.exchange(false, std::memory_order_acq_rel);
+    if (!hadAudio && !hadVideo) {
         return {};
     }
-    auto takes = recorder_.stop();
 
-    // Automatically import every recorded WAV take into its track on the timeline
-    // with exact round-trip latency compensation for sample-accurate overdubs.
-    std::vector<std::pair<size_t, graph::AudioClip>> loadedClips;
-    for (const auto& take : takes) {
-        if (take.trackIndex >= graph_.trackCount() || take.framesWritten == 0) continue;
-        graph::AudioClip clip;
-        if (!core::loadRecordedTakeAsClip(take.wavPath, take.timelineStartPos,
-                                          take.latencyCompensationSamples, clip)) {
-            continue;
+    std::vector<core::RecordedTakeInfo> takes;
+    if (hadAudio) {
+        takes = recorder_.stop();
+        std::vector<std::pair<size_t, graph::AudioClip>> loadedClips;
+        for (const auto& take : takes) {
+            if (take.trackIndex >= graph_.trackCount() || take.framesWritten == 0) continue;
+            graph::AudioClip clip;
+            if (!core::loadRecordedTakeAsClip(take.wavPath, take.timelineStartPos,
+                                              take.latencyCompensationSamples, clip)) {
+                continue;
+            }
+            clip.sourceFilePath = take.wavPath;
+            loadedClips.emplace_back(take.trackIndex, std::move(clip));
         }
-        clip.sourceFilePath = take.wavPath;
-        loadedClips.emplace_back(take.trackIndex, std::move(clip));
+
+        if (!loadedClips.empty()) {
+            auto guard = graph_.beginStructuralMutation();
+            for (auto& [trackIdx, clip] : loadedClips) {
+                if (trackIdx < graph_.trackCount()) {
+                    graph_.track(trackIdx).clips.push_back(std::move(clip));
+                }
+            }
+        }
     }
 
-    if (!loadedClips.empty()) {
-        auto guard = graph_.beginStructuralMutation();
-        for (auto& [trackIdx, clip] : loadedClips) {
-            if (trackIdx < graph_.trackCount()) {
-                graph_.track(trackIdx).clips.push_back(std::move(clip));
+    if (hadVideo) {
+        const double startSec = (meta_.sampleRate > 0.0)
+            ? (static_cast<double>(videoRecordStartSample_) / meta_.sampleRate)
+            : 0.0;
+        for (uint32_t s = 0; s < video::VideoCompositor::kMaxSimultaneousTakes; ++s) {
+            if (!videoRecorders_[s]) continue;
+            const auto st = videoRecorders_[s]->stop();
+            videoRecorders_[s].reset();
+            const std::string mp4Path = activeVideoTakePaths_[s];
+            activeVideoTakePaths_[s].clear();
+            if (!st.ok || mp4Path.empty()) continue;
+
+            const auto probed = video::probeVideoFile(mp4Path);
+            const double dur = (probed.valid && probed.durationSec > 0.0) ? probed.durationSec : st.durationSec;
+            const double fps = (probed.valid && probed.fps > 0.0) ? probed.fps : activeVideoTakeFps_[s];
+
+            while (videoClips_.size() <= s) {
+                video::VideoClipTrack empty;
+                empty.slotIndex = static_cast<uint32_t>(videoClips_.size());
+                empty.name = "Slot Cámara " + std::to_string(videoClips_.size() + 1);
+                videoClips_.push_back(std::move(empty));
             }
+            auto& vc = videoClips_[s];
+            vc.slotIndex = s;
+            vc.name = fs::path(mp4Path).filename().string();
+            vc.sourcePath = mp4Path;
+            vc.proxyPath.clear();
+            vc.timelineStartSec = startSec;
+            vc.durationSec = dur;
+            vc.sourceFps = fps;
+            vc.visible = true;
+
+            slotDecoders_[s].reset();
+            slotDecoderPath_[s].clear();
+
+            RecordedVideoTakeInfo info;
+            info.slotIndex = s;
+            info.mp4Path = mp4Path;
+            info.timelineStartSec = startSec;
+            info.durationSec = dur;
+            info.fps = fps;
+            info.framesWritten = st.framesWritten;
+            info.encoder = st.encoder;
+            lastRecordedVideoTakes_.push_back(std::move(info));
         }
     }
 
@@ -535,8 +643,18 @@ bool AtlasSessionController::importVideoClip(uint32_t slotIndex,
     resetVideoDecoders();
 
     if (generateProxy) {
-        const std::string proxyOut = (fs::path(videoFilePath).parent_path() /
-            (fs::path(videoFilePath).stem().string() + "_atlas_proxy.mp4")).string();
+        std::error_code ec;
+        const fs::path proxyDir = core::paths::proxiesDir();
+        fs::create_directories(proxyDir, ec);
+        uint64_t pathHash = 14695981039346656037ull;
+        for (unsigned char ch : videoFilePath) {
+            pathHash ^= ch;
+            pathHash *= 1099511628211ull;
+        }
+        const std::string proxyName = fs::path(videoFilePath).stem().string() + "_" +
+                                      std::to_string(pathHash & 0xFFFFFFFFull) + "_atlas_proxy.mp4";
+        const std::string proxyOut = ((!ec && fs::is_directory(proxyDir)) ? (proxyDir / proxyName)
+                                                                          : (fs::temp_directory_path() / proxyName)).string();
         if (video::generateVideoProxy(videoFilePath, proxyOut, 640, 360)) {
             vc.proxyPath = proxyOut;
         }
@@ -556,32 +674,61 @@ bool AtlasSessionController::openLiveCamera(uint32_t slotIndex,
     }
     closeLiveCamera(slotIndex);
     auto cam = std::make_unique<video::LiveCameraCapture>();
-    (void)fps;
-    if (!cam->open(deviceId, width, height)) {
-        if (outError) *outError = "Failed to open live camera via Media Foundation: " + deviceId;
+    if (!cam->open(deviceId, width, height, fps)) {
+        if (outError) *outError = "Failed to open live camera: " + deviceId;
         return false;
     }
+    video::LiveCameraCapture* rawCam = cam.get();
     liveCameras_[slotIndex] = std::move(cam);
+
+    auto hub = std::make_unique<video::LiveFrameHub>();
+    hub->start([rawCam](video::VideoFrameRGBA& out) { return rawCam->readFrame(out); });
+    liveCameraHubs_[slotIndex] = std::move(hub);
+    videoSlotArmed_[slotIndex] = true;
+
     while (videoClips_.size() <= slotIndex) {
         video::VideoClipTrack empty;
         empty.slotIndex = static_cast<uint32_t>(videoClips_.size());
         videoClips_.push_back(std::move(empty));
     }
+    videoClips_[slotIndex].slotIndex = slotIndex;
     videoClips_[slotIndex].name = "Live Cam " + std::to_string(slotIndex + 1);
     return true;
 }
 
 void AtlasSessionController::closeLiveCamera(uint32_t slotIndex) {
-    if (slotIndex < liveCameras_.size() && liveCameras_[slotIndex]) {
+    if (slotIndex >= liveCameras_.size()) return;
+    if (videoRecorders_[slotIndex]) {
+        (void)videoRecorders_[slotIndex]->stop();
+        videoRecorders_[slotIndex].reset();
+    }
+    if (liveCameraHubs_[slotIndex]) {
+        liveCameraHubs_[slotIndex]->stop();
+        liveCameraHubs_[slotIndex].reset();
+    }
+    if (liveCameras_[slotIndex]) {
         liveCameras_[slotIndex]->close();
         liveCameras_[slotIndex].reset();
     }
+    videoSlotArmed_[slotIndex] = false;
 }
 
 void AtlasSessionController::closeAllLiveCameras() {
     for (uint32_t i = 0; i < liveCameras_.size(); ++i) {
         closeLiveCamera(i);
     }
+}
+
+bool AtlasSessionController::isLiveCameraOpen(uint32_t slotIndex) const noexcept {
+    return slotIndex < liveCameras_.size() && liveCameras_[slotIndex] && liveCameras_[slotIndex]->isOpen();
+}
+
+void AtlasSessionController::setVideoSlotRecordArmed(uint32_t slotIndex, bool armed) noexcept {
+    if (slotIndex < videoSlotArmed_.size()) videoSlotArmed_[slotIndex] = armed;
+}
+
+bool AtlasSessionController::isVideoSlotRecordArmed(uint32_t slotIndex) const noexcept {
+    return slotIndex < videoSlotArmed_.size() && videoSlotArmed_[slotIndex];
 }
 
 void AtlasSessionController::resetVideoDecoders() {
@@ -595,37 +742,42 @@ video::VideoFrameRGBA AtlasSessionController::renderVideoPreviewFrame() {
 
     std::vector<const video::VideoFrameRGBA*> ptrs;
     ptrs.reserve(videoClips_.size());
+    uint64_t totalDropped = 0;
+
+    const bool playingBackTakes = isPlaying() && !isRecording();
 
     for (size_t i = 0; i < videoClips_.size() && i < decodedSlotFrames_.size(); ++i) {
         bool hasRealFrame = false;
-        if (liveCameras_[i] && liveCameras_[i]->isOpen()) {
-            hasRealFrame = liveCameras_[i]->readFrame(decodedSlotFrames_[i]);
+        const std::string& mediaPath = !videoClips_[i].proxyPath.empty()
+            ? videoClips_[i].proxyPath
+            : videoClips_[i].sourcePath;
+        const bool showLiveCam = (liveCameras_[i] && liveCameras_[i]->isOpen() && liveCameraHubs_[i]) &&
+                                 (!playingBackTakes || mediaPath.empty());
+
+        if (showLiveCam) {
+            hasRealFrame = liveCameraHubs_[i]->latest(decodedSlotFrames_[i]);
+        } else if (mediaPath.empty()) {
+            slotDecoders_[i].reset();
+            slotDecoderPath_[i].clear();
         } else {
-            const std::string& mediaPath = !videoClips_[i].proxyPath.empty()
-                ? videoClips_[i].proxyPath
-                : videoClips_[i].sourcePath;
-            if (mediaPath.empty()) {
-                slotDecoders_[i].reset();
-                slotDecoderPath_[i].clear();
-            } else {
-                if (!slotDecoders_[i] || slotDecoderPath_[i] != mediaPath) {
-                    auto dec = std::make_unique<video::PersistentVideoDecoder>();
-                    if (dec->open(mediaPath, targetW, targetH, true)) {
-                        dec->startAsync();
-                        slotDecoders_[i] = std::move(dec);
-                    } else {
-                        slotDecoders_[i].reset();
-                    }
-                    slotDecoderPath_[i] = mediaPath; // do not retry a failing file on every tick
+            if (!slotDecoders_[i] || slotDecoderPath_[i] != mediaPath) {
+                auto dec = std::make_unique<video::PersistentVideoDecoder>();
+                if (dec->open(mediaPath, targetW, targetH, true)) {
+                    dec->startAsync();
+                    slotDecoders_[i] = std::move(dec);
+                } else {
+                    slotDecoders_[i].reset();
                 }
-                if (slotDecoders_[i]) {
-                    slotDecoders_[i]->setOutputSize(targetW, targetH);
-                    const double clipTime = std::max(0.0, video::mapAudioClockToVideoSeconds(
-                        clock_.position(), meta_.sampleRate, videoClips_[i]));
-                    slotDecoders_[i]->requestTime(clipTime);
-                    hasRealFrame = slotDecoders_[i]->latestFrame(clipTime, decodedSlotFrames_[i]) ||
-                                   decodedSlotFrames_[i].valid();
-                }
+                slotDecoderPath_[i] = mediaPath;
+            }
+            if (slotDecoders_[i]) {
+                slotDecoders_[i]->setOutputSize(targetW, targetH);
+                const double clipTime = std::max(0.0, video::mapAudioClockToVideoSeconds(
+                    clock_.position(), meta_.sampleRate, videoClips_[i]));
+                slotDecoders_[i]->requestTime(clipTime);
+                hasRealFrame = slotDecoders_[i]->latestFrame(clipTime, decodedSlotFrames_[i]) ||
+                               decodedSlotFrames_[i].valid();
+                totalDropped += slotDecoders_[i]->stats().droppedFrames;
             }
         }
         ptrs.push_back(hasRealFrame ? &decodedSlotFrames_[i] : nullptr);
@@ -633,6 +785,8 @@ video::VideoFrameRGBA AtlasSessionController::renderVideoPreviewFrame() {
 
     video::VideoFrameRGBA out;
     videoCompositor_.composeFrame(ptrs, videoClips_, out);
+    resourceMonitor_.recordPreviewFrame();
+    resourceMonitor_.setDroppedVideoFrames(totalDropped);
     return out;
 }
 

@@ -72,7 +72,7 @@ target_include_directories(atlas_core PUBLIC
 find_package(Threads REQUIRED)
 target_link_libraries(atlas_core PUBLIC Threads::Threads)
 if (WIN32)
-    target_link_libraries(atlas_core PRIVATE psapi)
+    target_link_libraries(atlas_core PRIVATE psapi dxgi)
 endif()
 atlas_apply_warnings(atlas_core)
 
@@ -142,6 +142,7 @@ add_library(atlas_video STATIC
     engine/video/src/video_file_decoder.cpp
     engine/video/src/unified_exporter.cpp
     engine/video/src/av_mp4_writer.cpp
+    engine/video/src/video_take_recorder.cpp
     engine/video/src/persistent_video_decoder.cpp
 )
 find_package(PkgConfig QUIET)
@@ -158,7 +159,7 @@ endif()
 target_include_directories(atlas_video PUBLIC engine/video/include)
 target_link_libraries(atlas_video PUBLIC atlas_graph atlas_core atlas_dsp)
 if (WIN32)
-    target_link_libraries(atlas_video PRIVATE dxgi mf mfplat mfreadwrite mfuuid ole32)
+    target_link_libraries(atlas_video PRIVATE d3d11 d3dcompiler dxgi mf mfplat mfreadwrite mfuuid ole32 gdi32 user32)
 endif()
 atlas_apply_warnings(atlas_video)
 
@@ -286,6 +287,7 @@ if (ATLAS_BUILD_TESTS)
     set(ATLAS_TEST_TARGETS
         test_spsc_ring_buffer
         test_persistent_video_decoder
+        test_av_simultaneous_recording_and_transforms
         test_rt_zero_alloc
         test_pdc_alignment
         test_rt_vs_offline_pcm_parity

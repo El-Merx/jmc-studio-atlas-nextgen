@@ -264,7 +264,8 @@ json videoClipToJson(const video::VideoClipTrack& c) {
     return {{"name", c.name}, {"source", c.sourcePath}, {"proxy", c.proxyPath}, {"slot", c.slotIndex},
             {"start", c.timelineStartSec}, {"duration", c.durationSec}, {"fps", c.sourceFps}, {"visible", c.visible},
             {"transform", {{"cl", c.transform.cropLeft}, {"cr", c.transform.cropRight}, {"ct", c.transform.cropTop},
-                           {"cb", c.transform.cropBottom}, {"x", c.transform.posX}, {"y", c.transform.posY}, {"scale", c.transform.scale}}},
+                           {"cb", c.transform.cropBottom}, {"x", c.transform.posX}, {"y", c.transform.posY},
+                           {"scale", c.transform.scale}, {"rot", c.transform.rotationDegrees}}},
             {"color", {{"exposure", c.color.exposure}, {"contrast", c.color.contrast}, {"saturation", c.color.saturation},
                        {"temperature", c.color.temperature}, {"brightness", c.color.brightness}}},
             {"calibration", {{"offsetMs", c.calibration.offsetMs}, {"driftPpm", c.calibration.driftPpm}}}};
@@ -276,7 +277,7 @@ video::VideoClipTrack videoClipFromJson(const json& j) {
     c.sourceFps = j.value("fps", 30.0); c.visible = j.value("visible", true);
     const json t = j.value("transform", json::object());
     c.transform = {t.value("cl", 0.0f), t.value("cr", 0.0f), t.value("ct", 0.0f), t.value("cb", 0.0f),
-                   t.value("x", 0.0f), t.value("y", 0.0f), t.value("scale", 1.0f)};
+                   t.value("x", 0.0f), t.value("y", 0.0f), t.value("scale", 1.0f), t.value("rot", 0)};
     const json k = j.value("color", json::object());
     c.color = {k.value("exposure", 0.0f), k.value("contrast", 1.0f), k.value("saturation", 1.0f),
                k.value("temperature", 0.0f), k.value("brightness", 0.0f)};

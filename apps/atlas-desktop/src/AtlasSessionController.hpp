@@ -19,16 +19,28 @@
 #include "atlas/video/video_compositor.hpp"
 #include "atlas/video/video_file_decoder.hpp"
 #include "atlas/video/persistent_video_decoder.hpp"
+#include "atlas/video/video_take_recorder.hpp"
 #include "atlas/vst3/plugin_registry.hpp"
 #include "atlas/vst3/vst3_host.hpp"
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace atlas::ui {
+
+struct RecordedVideoTakeInfo {
+    uint32_t slotIndex{0};
+    std::string mp4Path;
+    double timelineStartSec{0.0};
+    double durationSec{0.0};
+    double fps{30.0};
+    uint64_t framesWritten{0};
+    std::string encoder;
+};
 
 /// Real-time engine coordinator backing the CANVAS Qt 6 desktop UI.
 /// Every UI control invokes real engine methods here — zero synthetic preview/export frames
@@ -71,15 +83,18 @@ public:
     bool openVst3Editor(size_t trackIdx, size_t insertIdx, void* nativeParentHandle);
     bool openVst3InstrumentEditor(size_t trackIdx, void* nativeParentHandle);
 
-    // Transport & Non-Destructive Multitrack Recording (auto-imports recorded takes into timeline)
+    // Transport & Non-Destructive Multitrack Audio + Video Recording
     void setRecordingDirectory(std::string dir);
     [[nodiscard]] const std::string& lastError() const noexcept { return lastError_; }
     [[nodiscard]] const std::string& recordingDirectory() const noexcept { return recordingDir_; }
     void play();
     void stop();
     bool startRecording(uint32_t countInBars);
-    /// Stops recording, flushes WAVs, and automatically inserts latency-compensated takes into tracks.
+    /// Stops audio & video recording, flushes WAVs/MP4s, and automatically inserts takes into timeline.
     std::vector<core::RecordedTakeInfo> stopRecording();
+    [[nodiscard]] const std::vector<RecordedVideoTakeInfo>& lastRecordedVideoTakes() const noexcept {
+        return lastRecordedVideoTakes_;
+    }
 
     // Tempo & Metronome
     void setBpm(double bpm);
@@ -91,7 +106,7 @@ public:
     bool saveProject(const std::string& path);
     bool loadProject(const std::string& path);
 
-    // Real Audiovisual Engine (real file import/decode, proxy generation, live camera capture)
+    // Real Audiovisual Engine (real file import/decode, proxy generation, live camera capture + take recording)
     void setVideoSettings(video::AspectRatioMode aspect, video::LayoutTemplate tpl, video::PreviewQuality preview);
     bool importVideoClip(uint32_t slotIndex,
                          const std::string& videoFilePath,
@@ -99,12 +114,15 @@ public:
                          std::string* outError = nullptr);
     bool openLiveCamera(uint32_t slotIndex,
                         const std::string& deviceId,
-                        uint32_t width = 640,
-                        uint32_t height = 360,
+                        uint32_t width = 1280,
+                        uint32_t height = 720,
                         double fps = 30.0,
                         std::string* outError = nullptr);
     void closeLiveCamera(uint32_t slotIndex);
     void closeAllLiveCameras();
+    [[nodiscard]] bool isLiveCameraOpen(uint32_t slotIndex) const noexcept;
+    void setVideoSlotRecordArmed(uint32_t slotIndex, bool armed) noexcept;
+    [[nodiscard]] bool isVideoSlotRecordArmed(uint32_t slotIndex) const noexcept;
 
     /// Renders a real preview frame from active live cameras and/or decoded real video files/proxies.
     video::VideoFrameRGBA renderVideoPreviewFrame();
@@ -128,7 +146,7 @@ public:
     [[nodiscard]] audio::IAudioBackend* audioBackend() noexcept { return backend_.get(); }
     [[nodiscard]] bool isAudioOpen() const noexcept { return backend_ != nullptr; }
     [[nodiscard]] bool isPlaying() const noexcept { return clock_.isRunning(); }
-    [[nodiscard]] bool isRecording() const noexcept { return recorder_.isRecording(); }
+    [[nodiscard]] bool isRecording() const noexcept { return recorder_.isRecording() || anyVideoRecording_.load(); }
 
 private:
     project::ProjectMetadata meta_;
@@ -148,6 +166,16 @@ private:
     project::ProjectMetadata lastLoadReport_;
 
     std::array<std::unique_ptr<video::LiveCameraCapture>, video::VideoCompositor::kMaxSimultaneousTakes> liveCameras_;
+    std::array<std::unique_ptr<video::LiveFrameHub>, video::VideoCompositor::kMaxSimultaneousTakes> liveCameraHubs_;
+    std::array<std::unique_ptr<video::VideoTakeRecorder>, video::VideoCompositor::kMaxSimultaneousTakes> videoRecorders_;
+    std::array<bool, video::VideoCompositor::kMaxSimultaneousTakes> videoSlotArmed_{};
+    std::array<std::string, video::VideoCompositor::kMaxSimultaneousTakes> activeVideoTakePaths_;
+    std::array<double, video::VideoCompositor::kMaxSimultaneousTakes> activeVideoTakeFps_{};
+    SamplePos videoRecordStartSample_{0};
+    std::chrono::steady_clock::time_point videoRecordWallStart_{};
+    std::atomic<bool> anyVideoRecording_{false};
+    std::vector<RecordedVideoTakeInfo> lastRecordedVideoTakes_;
+
     std::array<video::VideoFrameRGBA, video::VideoCompositor::kMaxSimultaneousTakes> decodedSlotFrames_;
     std::array<std::unique_ptr<video::PersistentVideoDecoder>, video::VideoCompositor::kMaxSimultaneousTakes> slotDecoders_;
     std::array<std::string, video::VideoCompositor::kMaxSimultaneousTakes> slotDecoderPath_;

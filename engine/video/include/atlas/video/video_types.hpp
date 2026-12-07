@@ -52,6 +52,7 @@ struct ClipTransform {
     float posX{0.0f};
     float posY{0.0f};
     float scale{1.0f};
+    int rotationDegrees{0}; // 0, 90, 180, 270 clockwise
 };
 
 /// Per-device and per-take A/V synchronization & temporal drift calibration.

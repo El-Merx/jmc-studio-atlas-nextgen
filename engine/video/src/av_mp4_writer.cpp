@@ -179,19 +179,21 @@ bool AvMp4Writer::open(const AvMp4Config& cfg) {
     d.vst->avg_frame_rate = d.vctx->framerate;
     avcodec_parameters_from_context(d.vst->codecpar, d.vctx);
 
-    const AVCodec* acodec = avcodec_find_encoder_by_name("aac");
-    if (!acodec) { d.err = "AAC encoder missing"; return false; }
-    d.actx = avcodec_alloc_context3(acodec);
-    d.actx->sample_rate = static_cast<int>(cfg.sampleRate);
-    av_channel_layout_default(&d.actx->ch_layout, static_cast<int>(cfg.audioChannels));
-    d.actx->sample_fmt = AV_SAMPLE_FMT_FLTP;
-    d.actx->bit_rate = cfg.audioBitrate;
-    d.actx->time_base = AVRational{1, static_cast<int>(cfg.sampleRate)};
-    if (global) d.actx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    if (avcodec_open2(d.actx, acodec, nullptr) < 0) { d.err = "open AAC"; return false; }
-    d.ast = avformat_new_stream(d.fmt, nullptr);
-    d.ast->time_base = d.actx->time_base;
-    avcodec_parameters_from_context(d.ast->codecpar, d.actx);
+    if (cfg.audioChannels > 0 && cfg.sampleRate > 0) {
+        const AVCodec* acodec = avcodec_find_encoder_by_name("aac");
+        if (!acodec) { d.err = "AAC encoder missing"; return false; }
+        d.actx = avcodec_alloc_context3(acodec);
+        d.actx->sample_rate = static_cast<int>(cfg.sampleRate);
+        av_channel_layout_default(&d.actx->ch_layout, static_cast<int>(cfg.audioChannels));
+        d.actx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+        d.actx->bit_rate = cfg.audioBitrate;
+        d.actx->time_base = AVRational{1, static_cast<int>(cfg.sampleRate)};
+        if (global) d.actx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        if (avcodec_open2(d.actx, acodec, nullptr) < 0) { d.err = "open AAC"; return false; }
+        d.ast = avformat_new_stream(d.fmt, nullptr);
+        d.ast->time_base = d.actx->time_base;
+        avcodec_parameters_from_context(d.ast->codecpar, d.actx);
+    }
 
     if (!(d.fmt->oformat->flags & AVFMT_NOFILE) && avio_open(&d.fmt->pb, cfg.path.c_str(), AVIO_FLAG_WRITE) < 0) {
         d.err = "cannot open output file (check folder permissions): " + cfg.path;
@@ -206,11 +208,13 @@ bool AvMp4Writer::open(const AvMp4Config& cfg) {
     d.vframe = av_frame_alloc();
     d.vframe->format = d.vpix; d.vframe->width = d.vctx->width; d.vframe->height = d.vctx->height;
     av_frame_get_buffer(d.vframe, 0);
-    d.aframe = av_frame_alloc();
-    d.aframe->format = AV_SAMPLE_FMT_FLTP; d.aframe->sample_rate = d.actx->sample_rate;
-    av_channel_layout_copy(&d.aframe->ch_layout, &d.actx->ch_layout);
-    d.aframe->nb_samples = d.actx->frame_size > 0 ? d.actx->frame_size : 1024;
-    av_frame_get_buffer(d.aframe, 0);
+    if (d.actx) {
+        d.aframe = av_frame_alloc();
+        d.aframe->format = AV_SAMPLE_FMT_FLTP; d.aframe->sample_rate = d.actx->sample_rate;
+        av_channel_layout_copy(&d.aframe->ch_layout, &d.actx->ch_layout);
+        d.aframe->nb_samples = d.actx->frame_size > 0 ? d.actx->frame_size : 1024;
+        av_frame_get_buffer(d.aframe, 0);
+    }
     d.pkt = av_packet_alloc();
     d.sws = sws_getContext(static_cast<int>(cfg.width), static_cast<int>(cfg.height), AV_PIX_FMT_RGBA,
                            d.vctx->width, d.vctx->height, d.vpix, SWS_BILINEAR, nullptr, nullptr, nullptr);
@@ -233,7 +237,7 @@ bool AvMp4Writer::writeVideoRGBA(const uint8_t* rgba) {
 
 bool AvMp4Writer::writeAudioInterleaved(const float* samples, size_t frames) {
     Impl& d = *impl_;
-    if (!d.opened) return false;
+    if (!d.opened || !d.actx || d.cfg.audioChannels == 0) return false;
     d.aPending.insert(d.aPending.end(), samples, samples + frames * d.cfg.audioChannels);
     return d.encodeAudioFrames(false);
 }
@@ -242,7 +246,7 @@ bool AvMp4Writer::close() {
     Impl& d = *impl_;
     bool ok = true;
     if (d.opened) {
-        ok = d.encodeAudioFrames(true);
+        if (d.actx) ok = d.encodeAudioFrames(true);
         if (d.vctx && avcodec_send_frame(d.vctx, nullptr) >= 0) ok = d.drain(d.vctx, d.vst) && ok;
         if (d.actx && avcodec_send_frame(d.actx, nullptr) >= 0) ok = d.drain(d.actx, d.ast) && ok;
         if (d.headerWritten) av_write_trailer(d.fmt);

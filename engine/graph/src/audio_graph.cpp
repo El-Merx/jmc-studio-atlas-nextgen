@@ -251,7 +251,8 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
         // 2) Add live hardware input ONLY if inputMonitoring is enabled
         if (t.inputMonitoring && liveInputs != nullptr && liveInputs->channels() > t.inputChannelOffset) {
             const float* inL = liveInputs->channelData(t.inputChannelOffset);
-            const float* inR = (t.inputChannelOffset + 1 < liveInputs->channels())
+            // CRIT-06: mono tracks must never bleed the adjacent physical input.
+            const float* inR = (t.recordChannels >= 2 && t.inputChannelOffset + 1 < liveInputs->channels())
                                    ? liveInputs->channelData(t.inputChannelOffset + 1)
                                    : inL;
             float* dstL = t.scratchBuffer.channelData(0);
@@ -403,6 +404,7 @@ dsp::AudioBuffer AudioGraph::renderOfflineToBuffer(SamplePos startPos,
     auto guard = beginStructuralMutation();
 
     const auto prevMode = qualityMode();
+    const BufferSize prevMaxBlockSize = maxBlockSize_;
     const uint32_t prevThresh = lowLatencyThreshold_.load(std::memory_order_acquire);
     setQualityMode(ProcessingQualityMode::HighQualityMix, prevThresh);
 
@@ -468,6 +470,9 @@ dsp::AudioBuffer AudioGraph::renderOfflineToBuffer(SamplePos startPos,
     }
     for (auto& p : masterInserts_) if (p) p->setProcessingMode(false);
     setQualityMode(prevMode, prevThresh);
+    // CRIT-05: restore live scratch buffer sizing (offline blockSize may be smaller).
+    prepare(sampleRate_, std::max(prevMaxBlockSize, blockSize), maxPdcSamples_);
+    reset();
 
     return fullOut;
 }

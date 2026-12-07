@@ -286,6 +286,7 @@ if (ATLAS_BUILD_TESTS)
         test_unified_audio_video_export
         test_session_controller_multichannel_record_overdub
         test_unified_mp4_end_to_end
+        test_mono_isolation_and_offline_block_restore
     )
 
     foreach(t ${ATLAS_TEST_TARGETS})

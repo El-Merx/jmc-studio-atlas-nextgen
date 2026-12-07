@@ -1,5 +1,6 @@
 #pragma once
 
+#include "atlas/core/metronome.hpp"
 #include "atlas/core/types.hpp"
 #include "atlas/midi/midi_event.hpp"
 
@@ -44,11 +45,18 @@ public:
     void quantize(int64_t gridTicks, float strength = 1.0f, float swing = 0.0f);
 
     /// RT-SAFE: collects sample-accurate NoteOn, NoteOff, and CC events falling within
-    /// [timelinePos, timelinePos + numFrames) into `outBuffer`. Zero heap allocations.
+    /// [timelinePos, timelinePos + numFrames) using constant `bpm`. Zero heap allocations.
     void collectEventsForBlockRT(SamplePos timelinePos,
                                  BufferSize numFrames,
                                  SampleRate sampleRate,
                                  double bpm,
+                                 MidiBuffer& outBuffer) const noexcept;
+
+    /// RT-SAFE: collects sample-accurate events respecting all tempo changes in `tempoMap` (MED-04).
+    void collectEventsForBlockRT(SamplePos timelinePos,
+                                 BufferSize numFrames,
+                                 SampleRate sampleRate,
+                                 const core::TempoMap& tempoMap,
                                  MidiBuffer& outBuffer) const noexcept;
 
 private:

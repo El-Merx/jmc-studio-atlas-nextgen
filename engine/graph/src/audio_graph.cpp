@@ -116,6 +116,7 @@ void AudioGraph::prepare(SampleRate sampleRate, BufferSize maxBlockSize, uint32_
 
     directMix_.allocate(2, maxBlockSize);
     directDelay_.prepare(2, maxPdcSamples_);
+    masterMix_.allocate(2, maxBlockSize);
     for (auto& b : buses_) {
         b.scratchBuffer.allocate(2, maxBlockSize);
         b.pdcDelayLine.prepare(2, maxPdcSamples_);
@@ -232,6 +233,7 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
                                       const midi::MidiBuffer* liveMidiInput) noexcept {
     masterOut.clear(numFrames);
     directMix_.clear(numFrames);
+    masterMix_.clear(numFrames);
     for (auto& b : buses_) {
         b.scratchBuffer.clear(numFrames);
     }
@@ -246,9 +248,11 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
 
     constexpr float kPiOver4 = 0.7853981633974483f;
     constexpr float kSqrt2 = 1.4142135623730951f;
-    const double currentBpm = bpm_.load(std::memory_order_acquire);
-    const uint8_t tsNum = timeSigNum_.load(std::memory_order_acquire);
-    const uint8_t tsDen = timeSigDen_.load(std::memory_order_acquire);
+    const auto& activeTempoMap = tempoMapBuf_.readRT();
+    const auto& tempoEntry = activeTempoMap.entryAt(timelinePos);
+    const double currentBpm = (activeTempoMap.size() > 1) ? tempoEntry.bpm : bpm_.load(std::memory_order_acquire);
+    const uint8_t tsNum = (activeTempoMap.size() > 1) ? static_cast<uint8_t>(tempoEntry.numerator) : timeSigNum_.load(std::memory_order_acquire);
+    const uint8_t tsDen = (activeTempoMap.size() > 1) ? static_cast<uint8_t>(tempoEntry.denominator) : timeSigDen_.load(std::memory_order_acquire);
     const bool monitorOnly = monitorOnly_.load(std::memory_order_acquire);
 
     bool pdcDirty = false;
@@ -330,7 +334,11 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
             t.scratchMidi.clear();
             for (const auto& mclip : t.midiClips) {
                 if (monitorOnly) break;
-                mclip.collectEventsForBlockRT(timelinePos, numFrames, sampleRate_, currentBpm, t.scratchMidi);
+                if (activeTempoMap.size() > 1) {
+                    mclip.collectEventsForBlockRT(timelinePos, numFrames, sampleRate_, activeTempoMap, t.scratchMidi);
+                } else {
+                    mclip.collectEventsForBlockRT(timelinePos, numFrames, sampleRate_, currentBpm, t.scratchMidi);
+                }
             }
             if ((t.recordArmed || t.inputMonitoring) && liveMidiInput != nullptr) {
                 for (size_t e = 0; e < liveMidiInput->size(); ++e) {
@@ -414,7 +422,7 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
         }
     }
 
-    // 10) Process Aux/Submix Buses and sum into Master
+    // 10) Process Aux/Submix/Cue Buses: routeToMaster -> masterMix_; independent Cue -> physical pair
     for (auto& b : buses_) {
         for (auto& proc : b.inserts) {
             if (proc && !isTemporarilyBypassedForTracking(*proc)) {
@@ -428,32 +436,45 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
         const float angle = (clampedPan + 1.0f) * kPiOver4;
         const float gL = b.gainLinear * std::cos(angle) * kSqrt2;
         const float gR = b.gainLinear * std::sin(angle) * kSqrt2;
-        float* mL = masterOut.channelData(0);
-        float* mR = masterOut.channelData(1);
         const float* bL = b.scratchBuffer.channelData(0);
         const float* bR = b.scratchBuffer.channelData(1);
-        for (BufferSize i = 0; i < numFrames; ++i) {
-            mL[i] += bL[i] * gL;
-            mR[i] += bR[i] * gR;
+
+        if (b.routeToMaster.load()) {
+            float* mL = masterMix_.channelData(0);
+            float* mR = masterMix_.channelData(1);
+            for (BufferSize i = 0; i < numFrames; ++i) {
+                mL[i] += bL[i] * gL;
+                mR[i] += bR[i] * gR;
+            }
+        } else {
+            const ChannelCount pairOff = b.outputChannelOffset.load();
+            if (pairOff < masterOut.channels()) {
+                float* oL = masterOut.channelData(pairOff);
+                float* oR = (pairOff + 1 < masterOut.channels()) ? masterOut.channelData(pairOff + 1) : nullptr;
+                for (BufferSize i = 0; i < numFrames; ++i) {
+                    oL[i] += bL[i] * gL;
+                    if (oR) oR[i] += bR[i] * gR;
+                }
+            }
         }
     }
 
     directDelay_.process(directMix_, numFrames);
-    masterOut.addFrom(directMix_, numFrames, 1.0f);
+    masterMix_.addFrom(directMix_, numFrames, 1.0f);
 
     // 11) Master insert chain
     for (auto& proc : masterInserts_) {
         if (proc && !isTemporarilyBypassedForTracking(*proc)) {
             proc->setTransportContext(tctx);
-            proc->process(masterOut, numFrames);
+            proc->process(masterMix_, numFrames);
         }
     }
 
     // 12) Master fader (with optional automation)
     const float baseMGain = masterGain_.load(std::memory_order_acquire);
     const bool hasMasterAuto = !masterVolumeAutomation_.empty();
-    float* mL = masterOut.channelData(0);
-    float* mR = masterOut.channelData(1);
+    float* mL = masterMix_.channelData(0);
+    float* mR = masterMix_.channelData(1);
     if (hasMasterAuto) {
         for (BufferSize i = 0; i < numFrames; ++i) {
             const float g = masterVolumeAutomation_.evaluateAt(timelinePos + static_cast<SamplePos>(i), baseMGain);
@@ -467,11 +488,24 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
         }
     }
 
-    // 13) RT telemetry (peaks + clipping detection)
+    // Route Master stereo bus to selected physical output pair (fallback to 0-1 on 2-ch offline export)
+    const ChannelCount hwOutCh = masterOut.channels();
+    if (hwOutCh > 0) {
+        ChannelCount mOff = masterOutputChannelOffset_.load(std::memory_order_acquire);
+        if (mOff + 1 >= hwOutCh) mOff = 0;
+        float* hwL = masterOut.channelData(mOff);
+        float* hwR = (mOff + 1 < hwOutCh) ? masterOut.channelData(mOff + 1) : nullptr;
+        for (BufferSize i = 0; i < numFrames; ++i) {
+            hwL[i] += mL[i];
+            if (hwR) hwR[i] += mR[i];
+        }
+    }
+
+    // 13) RT telemetry (peaks + clipping detection on Master stereo bus)
     if (telemetry != nullptr) {
         uint64_t clipped = 0;
-        const float pL = masterOut.peakAmplitude(0, numFrames, clipped);
-        const float pR = masterOut.peakAmplitude(1, numFrames, clipped);
+        const float pL = masterMix_.peakAmplitude(0, numFrames, clipped);
+        const float pR = masterMix_.peakAmplitude(1, numFrames, clipped);
         telemetry->updatePeaks(pL, pR, clipped);
     }
 }

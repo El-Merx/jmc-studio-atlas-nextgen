@@ -120,4 +120,43 @@ void MidiClip::collectEventsForBlockRT(SamplePos timelinePos,
     }
 }
 
+void MidiClip::collectEventsForBlockRT(SamplePos timelinePos,
+                                       BufferSize numFrames,
+                                       SampleRate sampleRate,
+                                       const core::TempoMap& tempoMap,
+                                       MidiBuffer& outBuffer) const noexcept {
+    if (sampleRate <= 0.0 || ppq == 0 || numFrames == 0) {
+        return;
+    }
+    if (tempoMap.size() <= 1) {
+        collectEventsForBlockRT(timelinePos, numFrames, sampleRate, tempoMap.entryAt(timelinePos).bpm, outBuffer);
+        return;
+    }
+
+    const SamplePos blockStart = timelinePos;
+    const SamplePos blockEnd = timelinePos + static_cast<SamplePos>(numFrames);
+
+    for (const auto& n : notes) {
+        const SamplePos noteOnSample = timelineStartSample + tempoMap.tickToSample(n.startTick, ppq, sampleRate);
+        const SamplePos noteOffSample = timelineStartSample + tempoMap.tickToSample(n.startTick + n.durationTicks, ppq, sampleRate);
+
+        if (noteOnSample >= blockStart && noteOnSample < blockEnd) {
+            const BufferSize offset = static_cast<BufferSize>(noteOnSample - blockStart);
+            outBuffer.addEvent(MidiEvent::noteOn(offset, n.channel, n.pitch, n.velocity));
+        }
+        if (noteOffSample >= blockStart && noteOffSample < blockEnd) {
+            const BufferSize offset = static_cast<BufferSize>(noteOffSample - blockStart);
+            outBuffer.addEvent(MidiEvent::noteOff(offset, n.channel, n.pitch, 0));
+        }
+    }
+
+    for (const auto& cc : ccEvents) {
+        const SamplePos ccSample = timelineStartSample + tempoMap.tickToSample(cc.tick, ppq, sampleRate);
+        if (ccSample >= blockStart && ccSample < blockEnd) {
+            const BufferSize offset = static_cast<BufferSize>(ccSample - blockStart);
+            outBuffer.addEvent(MidiEvent::controlChange(offset, cc.channel, cc.controller, cc.value));
+        }
+    }
+}
+
 } // namespace atlas::midi

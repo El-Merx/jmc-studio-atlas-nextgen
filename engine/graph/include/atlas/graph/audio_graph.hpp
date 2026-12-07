@@ -71,6 +71,10 @@ struct BusNode {
     RtParam<bool> solo{false};
     RtParam<float> gainLinear{1.0f};
     RtParam<float> pan{0.0f};
+    /// HIGH-07: true = sum into Master mix; false = independent Cue/Monitor bus routed directly
+    /// to physical output pair [outputChannelOffset, outputChannelOffset + 1] (e.g. Out 3-4 .. 11-12).
+    RtParam<bool> routeToMaster{true};
+    RtParam<ChannelCount> outputChannelOffset{0};
     float lastGL_{-1.0f}, lastGR_{-1.0f}; // RT-only smoothing state
     std::vector<std::shared_ptr<dsp::IAudioProcessor>> inserts;
 
@@ -185,17 +189,49 @@ public:
     void setMasterGainLinear(float gain) noexcept { masterGain_.store(gain, std::memory_order_release); }
     [[nodiscard]] const std::vector<std::shared_ptr<dsp::IAudioProcessor>>& masterInserts() const noexcept { return masterInserts_; }
     [[nodiscard]] float masterGainLinear() const noexcept { return masterGain_.load(std::memory_order_acquire); }
+    void setMasterOutputChannelOffset(ChannelCount offset) noexcept {
+        masterOutputChannelOffset_.store(offset, std::memory_order_release);
+    }
+    [[nodiscard]] ChannelCount masterOutputChannelOffset() const noexcept {
+        return masterOutputChannelOffset_.load(std::memory_order_acquire);
+    }
     AutomationLane& masterVolumeAutomation() noexcept { return masterVolumeAutomation_; }
     [[nodiscard]] const AutomationLane& masterVolumeAutomation() const noexcept { return masterVolumeAutomation_; }
 
-    void setBpm(double bpm) noexcept { bpm_.store(bpm > 10.0 ? bpm : 120.0, std::memory_order_release); }
+    void setBpm(double bpm) noexcept {
+        const double b = bpm > 10.0 ? bpm : 120.0;
+        bpm_.store(b, std::memory_order_release);
+        core::TempoMap tm = tempoMap();
+        if (tm.size() <= 1) {
+            tm.setInitial(b, timeSigNumerator(), timeSigDenominator());
+            setTempoMap(tm);
+        }
+    }
     [[nodiscard]] double bpm() const noexcept { return bpm_.load(std::memory_order_acquire); }
     void setTimeSignature(uint8_t num, uint8_t den) noexcept {
-        timeSigNum_.store(num > 0 ? num : 4, std::memory_order_release);
-        timeSigDen_.store(den > 0 ? den : 4, std::memory_order_release);
+        const uint8_t n = num > 0 ? num : 4;
+        const uint8_t d = den > 0 ? den : 4;
+        timeSigNum_.store(n, std::memory_order_release);
+        timeSigDen_.store(d, std::memory_order_release);
+        core::TempoMap tm = tempoMap();
+        if (tm.size() <= 1) {
+            tm.setInitial(bpm(), n, d);
+            setTempoMap(tm);
+        }
     }
     [[nodiscard]] uint8_t timeSigNumerator() const noexcept { return timeSigNum_.load(std::memory_order_acquire); }
     [[nodiscard]] uint8_t timeSigDenominator() const noexcept { return timeSigDen_.load(std::memory_order_acquire); }
+    void setTempoMap(const core::TempoMap& map) noexcept {
+        tempoMapBuf_.publish(map);
+        if (map.size() > 0) {
+            bpm_.store(map[0].bpm, std::memory_order_release);
+            timeSigNum_.store(static_cast<uint8_t>(map[0].numerator), std::memory_order_release);
+            timeSigDen_.store(static_cast<uint8_t>(map[0].denominator), std::memory_order_release);
+        }
+    }
+    [[nodiscard]] const core::TempoMap& tempoMap() const noexcept {
+        return tempoMapBuf_.uiLatest();
+    }
     void setTransportActive(bool playing, bool recording = false) noexcept {
         transportPlaying_.store(playing, std::memory_order_release);
         transportRecording_.store(recording, std::memory_order_release);
@@ -275,6 +311,7 @@ private:
     uint32_t totalLatencySamples_{0};
     dsp::AudioBuffer directMix_;      // Track->Master direct path, delayed to match the slowest bus
     dsp::DelayLine directDelay_;
+    dsp::AudioBuffer masterMix_;      // Stereo master bus mix prior to physical output pair routing
     uint32_t directPdcDelay_{0};
 
     std::vector<TrackNode> tracks_;
@@ -282,9 +319,11 @@ private:
     std::vector<std::shared_ptr<dsp::IAudioProcessor>> masterInserts_;
     AutomationLane masterVolumeAutomation_;
     std::atomic<float> masterGain_{1.0f};
+    std::atomic<ChannelCount> masterOutputChannelOffset_{0};
     std::atomic<double> bpm_{120.0};
     std::atomic<uint8_t> timeSigNum_{4};
     std::atomic<uint8_t> timeSigDen_{4};
+    core::TripleBuffer<core::TempoMap> tempoMapBuf_{};
     std::atomic<bool> transportPlaying_{true};
     std::atomic<bool> transportRecording_{false};
     std::atomic<uint32_t> qualityMode_{static_cast<uint32_t>(ProcessingQualityMode::HighQualityMix)};

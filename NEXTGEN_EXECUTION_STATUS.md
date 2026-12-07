@@ -6,9 +6,9 @@ Build/test: `cmake -S . -B /tmp/b -G Ninja -DCMAKE_CXX_FLAGS="-fsanitize=address
 Forbidden: any legacy ATLAS engine reference. Single final installer `JMCStudioAtlas_NEXTGEN_Setup_x64.exe` only.
 
 ## Findings status (✔ fixed+tested, ◐ partial, ✘ pending)
-CRIT: 01✔ 02✔ 03✔ 04✔(UI slot cam combo in Phase 5) 05◐ 06✔ 07✔(host+scanner done; UI Vst3EditorDialog/VSTi btn in Phase 5) 08✔(in-process libav MP4, tail preserved, test PASS; Windows HW encoders unverified) 09✘ 10✔
-HIGH: 01✔(D3D11 HLSL + tiled CPU; Qt GPU viewport in Phase 5) 02✔(Win32 Exclusive+PCM16/24+AUTOCONVERTPCM; physical Win test pending) 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample; UI import button pending) 06◐(ASIO/WASAPI formats+reset flags done; controller reopen poll next) 07✘ 08✔(streaming WAV + realtime bounce flag) 09✘ 10✘
-MED: 01✔ 02✔ 03✔(engine+persist done; UI sliders in Phase 5) 04✘ 05◐(proxiesDir done; async UI workers in Phase 5) 06◐   LOW: 01◐ 02✔ 03✔ 04✘
+CRIT: 01✔ 02✔ 03✔ 04✔(UI slot cam combo in Phase 5) 05✔(TSan 0 warnings!) 06✔ 07✔(host+scanner done; UI Vst3EditorDialog/VSTi btn in Phase 5) 08✔(in-process libav MP4, tail preserved; Windows HW encoders physical-pending) 09✘ 10✔
+HIGH: 01✔(D3D11 HLSL + tiled CPU; Qt GPU viewport in Phase 5) 02✔(Win32 Exclusive+PCM16/24+AUTOCONVERTPCM; physical Win test pending) 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample; UI import button in Phase 5) 06✔(ASIO/WASAPI formats+reset+pollDeviceHealthAndRecover) 07✔(Master/Bus/Metronome Out 1..12 + JSON v2) 08✔(streaming WAV + realtime bounce flag) 09✘ 10✘
+MED: 01✔ 02✔ 03✔(engine+persist done; UI sliders in Phase 5) 04✔(TripleBuffer TempoMap + MidiClip + SMF + JSON v2) 05◐(proxiesDir done; async UI workers in Phase 5) 06◐(main.cpp smoke-test remaining)   LOW: 01◐ 02✔ 03✔ 04✘
 
 ## Phases
 Phase 0 (safety/paths/hygiene): in progress. Phase 1..6: pending (see roadmap in prior plan: audio engine, VST3, video/AV record, persistence/export, CANVAS UI, E2E+installer).
@@ -63,3 +63,12 @@ Next exact action: Batch 8 — HIGH-02 WASAPI Exclusive/Shared, HIGH-06/LOW-03 A
 - `HIGH-03`: `atlas-stage1-diag` keeps monitoring active during count-in and calls `startCountIn` after `metronome.prepare(actualSr)`.
 - Local CTest (Linux ASan+UBSan): **30/30 PASS (0 warnings)**.
 Next exact action: Push to trigger Linux+Windows CI verification; then implement Batch 8b (HIGH-07 output pair routing 1..12, HIGH-06 controller reset recovery, MED-04 shared TempoMap, physical MIDI input backend, CRIT-05 thread-safe mutations + TSan test).
+
+## Update (batch 8b — CRIT-05 TSan 0 warnings, HIGH-06/HIGH-07/MED-04, Physical MIDI Input, Win CI mferror.h)
+- `engine/core/include/atlas/core/metronome.hpp`: `TripleBuffer<TempoMap>` (wait-free, 0 TSan warnings) + `tickToSample()`/`sampleToBarBeat()` + `Metronome::setOutputChannelOffset()`.
+- `engine/midi/{include/atlas/midi,src}/midi_input.*`: WinMM physical MIDI input + `"virtual:loopback"` lock-free SPSC ring; `midi_clip.*` TempoMap-aware RT sequencing.
+- `engine/graph/*` & `engine/project/src/project_serializer.cpp`: `BusNode` (`routeToMaster`, `outputChannelOffset`), `AudioGraph::setMasterOutputChannelOffset()` (Out 1..12 with 2-ch offline fallback), `TripleBuffer<TempoMap>`, JSON v2 persistence.
+- `AtlasSessionController`: separate WASAPI in/out device IDs, `pollDeviceHealthAndRecover()`, live MIDI audition & recording, RT-safe mutation helpers (`addBackingTrack`, `addBus`, `importAudioFileToTrack`, `importStandardMidiFile`, MIDI note edit/quantize, `setTimeSignature`, `setTempoMap`, `stop()` guarded `graph_.reset()`).
+- `video_capture_win32.cpp`: added `#include <mferror.h>` (fixes only Windows MSVC error from CI run `47898969852`).
+- Verification: **32/32 CTest PASS (ASan+UBSan, 0 warnings)** + **`test_rt_concurrency_tsan` PASS under ThreadSanitizer (`-fsanitize=thread`, 0 warnings!)**.
+Next exact action: Batch 9 — CRIT-09 complete CANVAS professional UI + real QtTest UI suite + remove `std::system` in `main.cpp`.

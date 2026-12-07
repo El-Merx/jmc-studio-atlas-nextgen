@@ -82,9 +82,13 @@ atlas_apply_warnings(atlas_core)
 add_library(atlas_midi STATIC
     engine/midi/src/midi_clip.cpp
     engine/midi/src/smf_io.cpp
+    engine/midi/src/midi_input.cpp
 )
 target_include_directories(atlas_midi PUBLIC engine/midi/include)
 target_link_libraries(atlas_midi PUBLIC atlas_core)
+if (WIN32)
+    target_link_libraries(atlas_midi PRIVATE winmm)
+endif()
 atlas_apply_warnings(atlas_midi)
 
 # ---------------------------------------------------------------------------
@@ -314,6 +318,8 @@ if (ATLAS_BUILD_TESTS)
         test_count_in_monitoring_exact_transition
         test_limiter_true_lookahead
         test_audio_import_formats
+        test_multichannel_output_routing_and_midi_input
+        test_rt_concurrency_tsan
     )
 
     foreach(t ${ATLAS_TEST_TARGETS})

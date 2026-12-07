@@ -13,6 +13,7 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <mfapi.h>
+#include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #else

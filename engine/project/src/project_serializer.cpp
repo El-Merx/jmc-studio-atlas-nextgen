@@ -304,6 +304,19 @@ bool loadProjectJson(const std::string& path, ProjectMetadata& meta, graph::Audi
     meta.layoutTemplate = m.value("layoutTemplate", 0);
     meta.previewQuality = m.value("previewQuality", 0);
     g.setBpm(meta.bpm);
+    g.setTimeSignature(meta.timeSigNum, meta.timeSigDen);
+    if (doc.contains("tempoMap") && doc["tempoMap"].is_array() && !doc["tempoMap"].empty()) {
+        core::TempoMap tm;
+        tm.clear();
+        for (const auto& ej : doc["tempoMap"]) {
+            tm.addChange(core::TimeSignatureChange{
+                ej.value("samplePos", SamplePos{0}),
+                ej.value("bpm", meta.bpm),
+                ej.value("num", 4u),
+                ej.value("den", 4u)});
+        }
+        g.setTempoMap(tm);
+    }
 
     for (const auto& tj : doc.value("tracks", json::array())) {
         const size_t id = g.addTrack(tj.value("name", "Track"));
@@ -358,11 +371,14 @@ bool loadProjectJson(const std::string& path, ProjectMetadata& meta, graph::Audi
         auto& b = g.bus(id);
         b.gainLinear = bj.value("gain", 1.0f); b.pan = bj.value("pan", 0.0f);
         b.mute = bj.value("mute", false); b.solo = bj.value("solo", false);
+        b.routeToMaster = bj.value("routeToMaster", true);
+        b.outputChannelOffset = static_cast<ChannelCount>(bj.value("outputOffset", 0u));
         for (const auto& ij : bj.value("inserts", json::array()))
             if (auto p = procFromJson(ij, meta, "Bus " + std::to_string(id + 1))) b.inserts.push_back(std::move(p));
     }
     const json ms = doc.value("master", json::object());
     g.setMasterGainLinear(ms.value("gain", 1.0f));
+    g.setMasterOutputChannelOffset(static_cast<ChannelCount>(ms.value("outputOffset", 0u)));
     automationFromJson(ms.value("auto", json::array()), g.masterVolumeAutomation());
     for (const auto& ij : ms.value("inserts", json::array()))
         if (auto p = procFromJson(ij, meta, "Master")) g.addMasterInsert(std::move(p));
@@ -386,6 +402,13 @@ bool saveProjectAtomic(const std::string& projectPath, const ProjectMetadata& me
                    {"bpm", meta.bpm}, {"timeSigNum", meta.timeSigNum}, {"timeSigDen", meta.timeSigDen},
                    {"aspectMode", meta.aspectMode}, {"layoutTemplate", meta.layoutTemplate},
                    {"previewQuality", meta.previewQuality}};
+    json tmap = json::array();
+    const auto tm = g.tempoMap();
+    for (size_t i = 0; i < tm.size(); ++i) {
+        const auto& e = tm[i];
+        tmap.push_back({{"samplePos", e.samplePosition}, {"bpm", e.bpm}, {"num", e.numerator}, {"den", e.denominator}});
+    }
+    doc["tempoMap"] = tmap;
     json tracks = json::array();
     for (size_t i = 0; i < g.trackCount(); ++i) {
         const auto& t = g.track(i);
@@ -424,12 +447,15 @@ bool saveProjectAtomic(const std::string& projectPath, const ProjectMetadata& me
         json ins = json::array();
         for (const auto& p : b.inserts) if (p) ins.push_back(procToJson(p));
         buses.push_back({{"name", b.name}, {"gain", b.gainLinear.load()}, {"pan", b.pan.load()},
-                         {"mute", b.mute.load()}, {"solo", b.solo.load()}, {"inserts", ins}});
+                         {"mute", b.mute.load()}, {"solo", b.solo.load()},
+                         {"routeToMaster", b.routeToMaster.load()}, {"outputOffset", b.outputChannelOffset.load()},
+                         {"inserts", ins}});
     }
     doc["buses"] = buses;
     json minserts = json::array();
     for (const auto& p : g.masterInserts()) if (p) minserts.push_back(procToJson(p));
-    doc["master"] = {{"gain", g.masterGainLinear()}, {"auto", automationToJson(g.masterVolumeAutomation())}, {"inserts", minserts}};
+    doc["master"] = {{"gain", g.masterGainLinear()}, {"outputOffset", g.masterOutputChannelOffset()},
+                     {"auto", automationToJson(g.masterVolumeAutomation())}, {"inserts", minserts}};
     json vids = json::array();
     for (const auto& v : meta.videoClips) vids.push_back(videoClipToJson(v));
     doc["video"] = vids;

@@ -17,6 +17,7 @@ AtlasSessionController::AtlasSessionController() {
 }
 
 AtlasSessionController::~AtlasSessionController() {
+    closeMidiInput();
     closeAllLiveCameras();
     closeAudioEngine();
 }
@@ -43,7 +44,8 @@ bool AtlasSessionController::openAudioEngine(const std::string& backendKey,
                                              SampleRate sr,
                                              BufferSize bufferSize,
                                              ChannelCount requestedInputs,
-                                             ChannelCount requestedOutputs) {
+                                             ChannelCount requestedOutputs,
+                                             const std::string& outputDeviceId) {
     closeAudioEngine();
 
     if (backendKey == "asio") backend_ = std::make_unique<audio::AsioBackend>();
@@ -57,9 +59,11 @@ bool AtlasSessionController::openAudioEngine(const std::string& backendKey,
     const auto devices = backend_->enumerateDevices();
     for (const auto& d : devices) {
         if (deviceId.empty() || d.id == deviceId || d.name == deviceId) {
-            if (resolvedIn == 0) resolvedIn = d.maxInputChannels;
-            if (resolvedOut == 0) resolvedOut = d.maxOutputChannels;
-            break;
+            if (resolvedIn == 0 && d.maxInputChannels > 0) resolvedIn = d.maxInputChannels;
+            if (outputDeviceId.empty() && resolvedOut == 0 && d.maxOutputChannels > 0) resolvedOut = d.maxOutputChannels;
+        }
+        if (!outputDeviceId.empty() && (d.id == outputDeviceId || d.name == outputDeviceId)) {
+            if (resolvedOut == 0 && d.maxOutputChannels > 0) resolvedOut = d.maxOutputChannels;
         }
     }
     if (resolvedIn == 0) resolvedIn = 2;
@@ -69,6 +73,7 @@ bool AtlasSessionController::openAudioEngine(const std::string& backendKey,
 
     audio::AudioStreamConfig cfg;
     cfg.deviceId = deviceId;
+    cfg.outputDeviceId = outputDeviceId;
     cfg.sampleRate = sr;
     cfg.bufferSize = bufferSize;
     cfg.inputChannels = resolvedIn;
@@ -79,6 +84,11 @@ bool AtlasSessionController::openAudioEngine(const std::string& backendKey,
         const auto t0 = std::chrono::steady_clock::now();
         out.clear(n);
 
+        // Drain live physical/virtual MIDI input lock-free (zero RT allocations)
+        rtLiveMidi_.clear();
+        midiInput_.drainToBufferRT(rtLiveMidi_);
+        const midi::MidiBuffer* liveMidiPtr = rtLiveMidi_.empty() ? nullptr : &rtLiveMidi_;
+
         if (clock_.isRunning()) {
             const SamplePos pos = clock_.position();
             if (metronome_.isInCountIn()) {
@@ -87,7 +97,7 @@ bool AtlasSessionController::openAudioEngine(const std::string& backendKey,
                 const BufferSize consumed = static_cast<BufferSize>(
                     std::min<SamplePos>(metronome_.countInRemainingSamples(), static_cast<SamplePos>(n)));
                 graph_.setMonitorOnly(true);
-                if (consumed > 0) graph_.processBlock(pos, &in, out, consumed, &telemetry_, nullptr);
+                if (consumed > 0) graph_.processBlock(pos, &in, out, consumed, &telemetry_, liveMidiPtr);
                 graph_.setMonitorOnly(false);
                 const BufferSize tail = n - consumed;
                 if (tail > 0 && rtInScratch_.maxFrames() >= tail) {
@@ -99,7 +109,7 @@ bool AtlasSessionController::openAudioEngine(const std::string& backendKey,
                         if (dropped > 0) telemetry_.diskDropSampleCount.fetch_add(dropped, std::memory_order_relaxed);
                     }
                     graph_.processBlock(pos, &rtInScratch_, rtOutScratch_, tail, &telemetry_, nullptr);
-                    for (ChannelCount c = 0; c < 2 && c < out.channels(); ++c) {
+                    for (ChannelCount c = 0; c < rtOutScratch_.channels() && c < out.channels(); ++c) {
                         float* d = out.channelData(c) + consumed;
                         const float* s = rtOutScratch_.channelData(c);
                         for (BufferSize i = 0; i < tail; ++i) d[i] += s[i];
@@ -112,15 +122,22 @@ bool AtlasSessionController::openAudioEngine(const std::string& backendKey,
                     const size_t dropped = recorder_.pushInputsRT(in, n);
                     if (dropped > 0) telemetry_.diskDropSampleCount.fetch_add(dropped, std::memory_order_relaxed);
                 }
-                graph_.processBlock(pos, &in, out, n, &telemetry_, nullptr);
+                if (liveMidiPtr && midiRecording_.load(std::memory_order_relaxed)) {
+                    for (size_t i = 0; i < liveMidiPtr->size(); ++i) {
+                        const auto& ev = (*liveMidiPtr)[i];
+                        RecordedMidiEvent rec{pos + static_cast<SamplePos>(ev.sampleOffset), ev};
+                        (void)midiRecordRing_.push(rec);
+                    }
+                }
+                graph_.processBlock(pos, &in, out, n, &telemetry_, liveMidiPtr);
                 if (metronome_.isEnabled()) {
                     metronome_.processRT(pos, out, n);
                 }
                 clock_.advance(n);
             }
         } else {
-            // Live input monitoring while stopped
-            graph_.processBlock(clock_.position(), &in, out, n, &telemetry_, nullptr);
+            // Live input monitoring + live MIDI synth audition while stopped
+            graph_.processBlock(clock_.position(), &in, out, n, &telemetry_, liveMidiPtr);
         }
 
         const auto t1 = std::chrono::steady_clock::now();
@@ -140,10 +157,17 @@ bool AtlasSessionController::openAudioEngine(const std::string& backendKey,
     meta_.bufferSize = actualBuf;
     activeInputChannels_ = resolvedIn;
     activeOutputChannels_ = resolvedOut;
+    activeBackendKey_ = backendKey;
+    activeDeviceId_ = deviceId;
+    activeOutputDeviceId_ = outputDeviceId;
+    activeRequestedSr_ = actualSr;
+    activeRequestedBuf_ = actualBuf;
+    activeRequestedIn_ = requestedInputs;
+    activeRequestedOut_ = requestedOutputs;
     activeBudgetUs_.store(static_cast<uint64_t>((1e6 * actualBuf) / actualSr), std::memory_order_release);
 
     rtInScratch_.allocate(resolvedIn, actualBuf);
-    rtOutScratch_.allocate(2, actualBuf);
+    rtOutScratch_.allocate(resolvedOut, actualBuf);
     {
         auto guard = graph_.beginStructuralMutation();
         clock_.configure(actualSr, meta_.bpm, meta_.timeSigNum, meta_.timeSigDen);
@@ -180,6 +204,51 @@ bool AtlasSessionController::openAsioControlPanel() {
     return backend_ ? backend_->openControlPanel() : false;
 }
 
+bool AtlasSessionController::pollDeviceHealthAndRecover(std::string* outStatus) {
+    bool recovered = false;
+    if (backend_ && backend_->hasResetRequest()) {
+        const std::string key = activeBackendKey_;
+        const BufferSize reqBuf = (key == "asio" || key == "loopback") ? 0 : activeRequestedBuf_;
+        const SampleRate reqSr = backend_->actualSampleRate() > 0.0
+            ? backend_->actualSampleRate()
+            : activeRequestedSr_;
+        const std::string inId = activeDeviceId_;
+        const std::string outId = activeOutputDeviceId_;
+        const ChannelCount inCh = activeRequestedIn_;
+        const ChannelCount outCh = activeRequestedOut_;
+
+        const bool ok = openAudioEngine(key, inId, reqSr, reqBuf, inCh, outCh, outId);
+        if (outStatus) {
+            *outStatus = ok
+                ? ("Dispositivo de audio recuperado (buffer=" + std::to_string(meta_.bufferSize) + " muestras).")
+                : "Error al reabrir dispositivo de audio tras reset/desconexión.";
+        }
+        recovered = ok;
+    }
+
+    for (uint32_t s = 0; s < video::VideoCompositor::kMaxSimultaneousTakes; ++s) {
+        if (liveCameras_[s] && liveCameras_[s]->isOpen() && liveCameras_[s]->isDeviceLost()) {
+            closeLiveCamera(s);
+            if (outStatus && outStatus->empty()) {
+                *outStatus = "Cámara en Slot " + std::to_string(s + 1) + " desconectada.";
+            }
+        }
+    }
+    return recovered;
+}
+
+std::vector<midi::MidiInputDeviceInfo> AtlasSessionController::listMidiInputDevices() const {
+    return midi::MidiInputDevice::enumerateDevices();
+}
+
+bool AtlasSessionController::openMidiInput(const std::string& deviceId) {
+    return midiInput_.open(deviceId);
+}
+
+void AtlasSessionController::closeMidiInput() {
+    midiInput_.close();
+}
+
 size_t AtlasSessionController::addAudioTrack(const std::string& name,
                                              ChannelCount physicalInputStart,
                                              uint16_t recordChannels) {
@@ -202,6 +271,27 @@ size_t AtlasSessionController::addMidiTrack(const std::string& name) {
     return idx;
 }
 
+size_t AtlasSessionController::addBackingTrack(const std::string& name) {
+    auto guard = graph_.beginStructuralMutation();
+    const size_t idx = graph_.addTrack(name);
+    graph_.track(idx).isBackingTrack = true;
+    graph_.attachDefaultSignalFx(idx, true);
+    graph_.prepare(meta_.sampleRate, meta_.bufferSize);
+    return idx;
+}
+
+size_t AtlasSessionController::addBus(const std::string& name,
+                                      bool routeToMaster,
+                                      ChannelCount outputChannelOffset) {
+    auto guard = graph_.beginStructuralMutation();
+    const size_t idx = graph_.addBus(name);
+    auto& b = graph_.bus(idx);
+    b.routeToMaster = routeToMaster;
+    b.outputChannelOffset = outputChannelOffset;
+    graph_.prepare(meta_.sampleRate, meta_.bufferSize);
+    return idx;
+}
+
 bool AtlasSessionController::setTrackInput(size_t trackIdx,
                                            ChannelCount physicalInputStart,
                                            uint16_t recordChannels) {
@@ -210,6 +300,108 @@ bool AtlasSessionController::setTrackInput(size_t trackIdx,
     auto& t = graph_.track(trackIdx);
     t.inputChannelOffset = physicalInputStart;
     t.recordChannels = (recordChannels >= 2) ? 2 : 1;
+    return true;
+}
+
+bool AtlasSessionController::importAudioFileToTrack(size_t trackIdx,
+                                                    const std::string& filePath,
+                                                    SamplePos timelineStart,
+                                                    std::string* outError) {
+    if (trackIdx >= graph_.trackCount()) {
+        if (outError) *outError = "Índice de pista inválido.";
+        return false;
+    }
+    graph::AudioClip clip;
+    if (!core::importAudioFileAsClip(filePath, timelineStart, static_cast<uint32_t>(meta_.sampleRate), clip)) {
+        const std::string err = "No se pudo importar el archivo de audio (WAV/FLAC/MP3): " + filePath;
+        if (outError) *outError = err;
+        lastError_ = err;
+        return false;
+    }
+    auto guard = graph_.beginStructuralMutation();
+    if (trackIdx >= graph_.trackCount()) return false;
+    graph_.track(trackIdx).clips.push_back(std::move(clip));
+    return true;
+}
+
+bool AtlasSessionController::importStandardMidiFile(size_t trackIdx,
+                                                    const std::string& midiPath,
+                                                    bool applyTempoMap) {
+    if (trackIdx >= graph_.trackCount()) return false;
+    midi::SmfDocument doc;
+    if (!midi::readStandardMidiFile(midiPath, doc) || doc.tracks.empty()) {
+        return false;
+    }
+
+    if (applyTempoMap && (!doc.tempoEvents.empty() || !doc.timeSignatureEvents.empty())) {
+        core::TempoMap tm;
+        tm.clear();
+        const double initBpm = !doc.tempoEvents.empty() ? doc.tempoEvents.front().bpm : meta_.bpm;
+        const uint32_t initNum = !doc.timeSignatureEvents.empty() ? doc.timeSignatureEvents.front().numerator : meta_.timeSigNum;
+        const uint32_t initDen = !doc.timeSignatureEvents.empty() ? doc.timeSignatureEvents.front().denominator : meta_.timeSigDen;
+        tm.addChange(core::TimeSignatureChange{0, initBpm, initNum, initDen});
+        for (size_t i = 1; i < doc.tempoEvents.size(); ++i) {
+            const SamplePos sp = tm.tickToSample(doc.tempoEvents[i].tick, doc.ppq, meta_.sampleRate);
+            tm.addChange(core::TimeSignatureChange{sp, doc.tempoEvents[i].bpm, initNum, initDen});
+        }
+        setTempoMap(tm);
+    }
+
+    auto guard = graph_.beginStructuralMutation();
+    if (trackIdx >= graph_.trackCount()) return false;
+    graph_.track(trackIdx).midiClips.push_back(std::move(doc.tracks.front()));
+    return true;
+}
+
+bool AtlasSessionController::addMidiNote(size_t trackIdx, int64_t startTick, int64_t durationTicks,
+                                         uint8_t pitch, uint8_t velocity, uint8_t channel) {
+    if (trackIdx >= graph_.trackCount()) return false;
+    auto guard = graph_.beginStructuralMutation();
+    auto& t = graph_.track(trackIdx);
+    if (t.midiClips.empty()) {
+        midi::MidiClip mc;
+        mc.name = "MIDI Clip";
+        t.midiClips.push_back(std::move(mc));
+    }
+    t.midiClips.front().addNote(std::max<int64_t>(0, startTick), std::max<int64_t>(1, durationTicks), pitch, velocity, channel);
+    return true;
+}
+
+bool AtlasSessionController::removeMidiNote(size_t trackIdx, size_t noteIdx) {
+    if (trackIdx >= graph_.trackCount()) return false;
+    auto guard = graph_.beginStructuralMutation();
+    auto& t = graph_.track(trackIdx);
+    if (t.midiClips.empty() || noteIdx >= t.midiClips.front().notes.size()) return false;
+    t.midiClips.front().notes.erase(t.midiClips.front().notes.begin() + static_cast<std::ptrdiff_t>(noteIdx));
+    return true;
+}
+
+bool AtlasSessionController::moveMidiNote(size_t trackIdx, size_t noteIdx, int64_t newStartTick, uint8_t newPitch) {
+    if (trackIdx >= graph_.trackCount()) return false;
+    auto guard = graph_.beginStructuralMutation();
+    auto& t = graph_.track(trackIdx);
+    if (t.midiClips.empty() || noteIdx >= t.midiClips.front().notes.size()) return false;
+    auto& n = t.midiClips.front().notes[noteIdx];
+    n.startTick = std::max<int64_t>(0, newStartTick);
+    n.pitch = std::min<uint8_t>(newPitch, 127);
+    return true;
+}
+
+bool AtlasSessionController::resizeMidiNote(size_t trackIdx, size_t noteIdx, int64_t newDurationTicks) {
+    if (trackIdx >= graph_.trackCount()) return false;
+    auto guard = graph_.beginStructuralMutation();
+    auto& t = graph_.track(trackIdx);
+    if (t.midiClips.empty() || noteIdx >= t.midiClips.front().notes.size()) return false;
+    t.midiClips.front().notes[noteIdx].durationTicks = std::max<int64_t>(1, newDurationTicks);
+    return true;
+}
+
+bool AtlasSessionController::quantizeTrackMidi(size_t trackIdx, int64_t gridTicks, double strength) {
+    if (trackIdx >= graph_.trackCount()) return false;
+    auto guard = graph_.beginStructuralMutation();
+    auto& t = graph_.track(trackIdx);
+    if (t.midiClips.empty()) return false;
+    t.midiClips.front().quantize(gridTicks, strength);
     return true;
 }
 
@@ -291,13 +483,18 @@ void AtlasSessionController::setRecordingDirectory(std::string dir) {
 
 void AtlasSessionController::play() {
     clock_.setTransportState(core::TransportState::Playing);
+    graph_.setTransportActive(true, false);
 }
 
 void AtlasSessionController::stop() {
     stopRecording();
     clock_.setTransportState(core::TransportState::Stopped);
+    graph_.setTransportActive(false, false);
     clock_.setPosition(0);
-    graph_.reset();
+    {
+        auto guard = graph_.beginStructuralMutation();
+        graph_.reset();
+    }
 }
 
 bool AtlasSessionController::startRecording(uint32_t countInBars) {
@@ -311,14 +508,19 @@ bool AtlasSessionController::startRecording(uint32_t countInBars) {
     }
 
     std::vector<core::ArmedTrackSpec> armedAudio;
+    armedMidiTracks_.clear();
     for (size_t i = 0; i < graph_.trackCount(); ++i) {
         const auto& t = graph_.track(i);
         if (t.recordArmed) {
-            core::ArmedTrackSpec spec;
-            spec.trackIndex = i;
-            spec.inputChannelStart = t.inputChannelOffset;
-            spec.channelCount = (t.recordChannels >= 2) ? 2 : 1;
-            armedAudio.push_back(spec);
+            if (t.instrument != nullptr) {
+                armedMidiTracks_.push_back(i);
+            } else {
+                core::ArmedTrackSpec spec;
+                spec.trackIndex = i;
+                spec.inputChannelStart = t.inputChannelOffset;
+                spec.channelCount = (t.recordChannels >= 2) ? 2 : 1;
+                armedAudio.push_back(spec);
+            }
         }
     }
 
@@ -329,8 +531,8 @@ bool AtlasSessionController::startRecording(uint32_t countInBars) {
         }
     }
 
-    if (armedAudio.empty() && armedVideoSlots.empty()) {
-        lastError_ = "Arma al menos una pista de audio o conecta/arma una cámara antes de grabar.";
+    if (armedAudio.empty() && armedMidiTracks_.empty() && armedVideoSlots.empty()) {
+        lastError_ = "Arma al menos una pista de audio/MIDI o conecta/arma una cámara antes de grabar.";
         return false;
     }
 
@@ -348,6 +550,13 @@ bool AtlasSessionController::startRecording(uint32_t countInBars) {
             lastError_ = "No se pudieron abrir los archivos WAV de grabación en: " + recordingDir_;
             return false;
         }
+    }
+
+    if (!armedMidiTracks_.empty()) {
+        RecordedMidiEvent discard{};
+        while (midiRecordRing_.pop(discard)) {}
+        midiRecordStartSample_ = recStartSample;
+        midiRecording_.store(true, std::memory_order_release);
     }
 
     if (countInBars > 0 && audioActive_.load(std::memory_order_relaxed)) {
@@ -384,7 +593,7 @@ bool AtlasSessionController::startRecording(uint32_t countInBars) {
             activeVideoTakeFps_[s] = static_cast<double>(fpsInt);
             videoRecorders_[s] = std::move(vrec);
             startedAnyVideo = true;
-        } else if (armedAudio.empty()) {
+        } else if (armedAudio.empty() && armedMidiTracks_.empty()) {
             lastError_ = "No se pudo iniciar la grabación de video MP4 en: " + mp4Path;
             return false;
         }
@@ -392,13 +601,15 @@ bool AtlasSessionController::startRecording(uint32_t countInBars) {
     anyVideoRecording_.store(startedAnyVideo, std::memory_order_release);
 
     clock_.setTransportState(core::TransportState::Recording);
+    graph_.setTransportActive(true, true);
     return true;
 }
 
 std::vector<core::RecordedTakeInfo> AtlasSessionController::stopRecording() {
     const bool hadAudio = recorder_.isRecording();
+    const bool hadMidi = midiRecording_.exchange(false, std::memory_order_acq_rel);
     const bool hadVideo = anyVideoRecording_.exchange(false, std::memory_order_acq_rel);
-    if (!hadAudio && !hadVideo) {
+    if (!hadAudio && !hadMidi && !hadVideo) {
         return {};
     }
 
@@ -425,6 +636,61 @@ std::vector<core::RecordedTakeInfo> AtlasSessionController::stopRecording() {
                 }
             }
         }
+    }
+
+    if (hadMidi && !armedMidiTracks_.empty()) {
+        std::vector<RecordedMidiEvent> captured;
+        RecordedMidiEvent rec{};
+        while (midiRecordRing_.pop(rec)) {
+            captured.push_back(rec);
+        }
+        if (!captured.empty()) {
+            midi::MidiClip mc;
+            mc.name = "MIDI Take " + std::to_string(takeCounter_);
+            mc.timelineStartSample = midiRecordStartSample_;
+            mc.ppq = 480;
+            const double ticksPerSample = (meta_.bpm / 60.0) * static_cast<double>(mc.ppq) /
+                                          std::max(1.0, meta_.sampleRate);
+
+            struct ActiveNote { int64_t startTick{0}; uint8_t vel{100}; uint8_t ch{0}; bool active{false}; };
+            std::array<ActiveNote, 128> activeNotes{};
+            int64_t maxTick = 480;
+
+            for (const auto& r : captured) {
+                const int64_t relSample = std::max<SamplePos>(0, r.samplePos - midiRecordStartSample_);
+                const int64_t tick = static_cast<int64_t>(std::llround(static_cast<double>(relSample) * ticksPerSample));
+                maxTick = std::max(maxTick, tick);
+                if (r.ev.isNoteOn()) {
+                    const uint8_t p = std::min<uint8_t>(r.ev.data1, 127);
+                    activeNotes[p] = ActiveNote{tick, r.ev.data2, r.ev.channel(), true};
+                } else if (r.ev.isNoteOff()) {
+                    const uint8_t p = std::min<uint8_t>(r.ev.data1, 127);
+                    if (activeNotes[p].active) {
+                        const int64_t dur = std::max<int64_t>(60, tick - activeNotes[p].startTick);
+                        mc.addNote(activeNotes[p].startTick, dur, p, activeNotes[p].vel, activeNotes[p].ch);
+                        activeNotes[p].active = false;
+                    }
+                } else if (r.ev.isControlChange()) {
+                    mc.ccEvents.push_back({tick, r.ev.channel(), r.ev.data1, r.ev.data2});
+                }
+            }
+            for (uint8_t p = 0; p < 128; ++p) {
+                if (activeNotes[p].active) {
+                    const int64_t dur = std::max<int64_t>(120, maxTick - activeNotes[p].startTick);
+                    mc.addNote(activeNotes[p].startTick, dur, p, activeNotes[p].vel, activeNotes[p].ch);
+                }
+            }
+
+            if (!mc.notes.empty() || !mc.ccEvents.empty()) {
+                auto guard = graph_.beginStructuralMutation();
+                for (size_t trackIdx : armedMidiTracks_) {
+                    if (trackIdx < graph_.trackCount()) {
+                        graph_.track(trackIdx).midiClips.push_back(mc);
+                    }
+                }
+            }
+        }
+        armedMidiTracks_.clear();
     }
 
     if (hadVideo) {
@@ -474,6 +740,7 @@ std::vector<core::RecordedTakeInfo> AtlasSessionController::stopRecording() {
         }
     }
 
+    graph_.setTransportActive(clock_.isRunning(), false);
     return takes;
 }
 
@@ -481,8 +748,30 @@ void AtlasSessionController::setBpm(double bpm) {
     meta_.bpm = bpm;
     graph_.setBpm(bpm);
     clock_.configure(meta_.sampleRate, bpm, meta_.timeSigNum, meta_.timeSigDen);
-    core::TempoMap tm;
-    tm.setInitial(bpm, meta_.timeSigNum, meta_.timeSigDen);
+    core::TempoMap tm = graph_.tempoMap();
+    if (tm.size() <= 1) {
+        tm.setInitial(bpm, meta_.timeSigNum, meta_.timeSigDen);
+        graph_.setTempoMap(tm);
+    }
+    metronome_.setTempoMap(tm);
+}
+
+void AtlasSessionController::setTimeSignature(uint32_t numerator, uint32_t denominator) {
+    meta_.timeSigNum = numerator > 0 ? numerator : 4;
+    meta_.timeSigDen = denominator > 0 ? denominator : 4;
+    graph_.setTimeSignature(meta_.timeSigNum, meta_.timeSigDen);
+    clock_.configure(meta_.sampleRate, meta_.bpm, meta_.timeSigNum, meta_.timeSigDen);
+    metronome_.setTempoMap(graph_.tempoMap());
+}
+
+void AtlasSessionController::setTempoMap(const core::TempoMap& tm) {
+    if (tm.size() > 0) {
+        meta_.bpm = tm[0].bpm;
+        meta_.timeSigNum = tm[0].numerator;
+        meta_.timeSigDen = tm[0].denominator;
+    }
+    graph_.setTempoMap(tm);
+    clock_.configure(meta_.sampleRate, meta_.bpm, meta_.timeSigNum, meta_.timeSigDen);
     metronome_.setTempoMap(tm);
 }
 
@@ -498,6 +787,10 @@ void AtlasSessionController::setMetronomeEnabled(bool enabled) {
     metronome_.setEnabled(enabled);
 }
 
+void AtlasSessionController::setMetronomeOutputChannelOffset(ChannelCount offset) {
+    metronome_.setOutputChannelOffset(offset);
+}
+
 void AtlasSessionController::createReferenceSession() {
     auto guard = graph_.beginStructuralMutation();
 
@@ -509,6 +802,8 @@ void AtlasSessionController::createReferenceSession() {
 
     graph_.clear();
     graph_.setBpm(meta_.bpm);
+    graph_.setTimeSignature(meta_.timeSigNum, meta_.timeSigDen);
+    metronome_.setTempoMap(graph_.tempoMap());
 
     // Aux Reverb Bus
     const size_t revBus = graph_.addBus("Aux Reverb");
@@ -597,6 +892,8 @@ bool AtlasSessionController::loadProject(const std::string& path) {
     meta_ = m;
     meta_.videoClips.clear();
     videoClips_ = m.videoClips;
+    clock_.configure(meta_.sampleRate, meta_.bpm, meta_.timeSigNum, meta_.timeSigDen);
+    metronome_.setTempoMap(graph_.tempoMap());
     resetVideoDecoders();
     canvasAspect_ = static_cast<video::AspectRatioMode>(m.aspectMode);
     canvasLayout_ = static_cast<video::LayoutTemplate>(m.layoutTemplate);

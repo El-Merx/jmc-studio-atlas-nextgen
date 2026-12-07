@@ -30,11 +30,22 @@ void AudioGraph::attachDefaultSignalFx(size_t trackIndex, bool initiallyBypassed
 
 bool AudioGraph::moveTrackInsert(size_t trackIndex, size_t fromIdx, size_t toIdx) {
     if (trackIndex >= tracks_.size()) return false;
+    auto guard = beginStructuralMutation();
     auto& ins = tracks_[trackIndex].inserts;
     if (fromIdx >= ins.size() || toIdx >= ins.size() || fromIdx == toIdx) return false;
     auto item = std::move(ins[fromIdx]);
     ins.erase(ins.begin() + static_cast<std::ptrdiff_t>(fromIdx));
     ins.insert(ins.begin() + static_cast<std::ptrdiff_t>(toIdx), std::move(item));
+    return true;
+}
+
+bool AudioGraph::removeTrackInsert(size_t trackIndex, size_t insertIdx) {
+    if (trackIndex >= tracks_.size()) return false;
+    auto guard = beginStructuralMutation();
+    auto& ins = tracks_[trackIndex].inserts;
+    if (insertIdx >= ins.size()) return false;
+    ins.erase(ins.begin() + static_cast<std::ptrdiff_t>(insertIdx));
+    recalculatePdc();
     return true;
 }
 
@@ -173,6 +184,25 @@ void AudioGraph::processBlock(SamplePos timelinePos,
                               BufferSize numFrames,
                               core::RtTelemetry* telemetry,
                               const midi::MidiBuffer* liveMidiInput) noexcept {
+    masterOut.clear(numFrames);
+    if (mutationDepth_.load(std::memory_order_acquire) != 0) {
+        return;
+    }
+    rtInProcessBlock_.store(true, std::memory_order_seq_cst);
+    if (mutationDepth_.load(std::memory_order_seq_cst) != 0) {
+        rtInProcessBlock_.store(false, std::memory_order_release);
+        return;
+    }
+    processBlockInternal(timelinePos, liveInputs, masterOut, numFrames, telemetry, liveMidiInput);
+    rtInProcessBlock_.store(false, std::memory_order_release);
+}
+
+void AudioGraph::processBlockInternal(SamplePos timelinePos,
+                                      const dsp::AudioBuffer* liveInputs,
+                                      dsp::AudioBuffer& masterOut,
+                                      BufferSize numFrames,
+                                      core::RtTelemetry* telemetry,
+                                      const midi::MidiBuffer* liveMidiInput) noexcept {
     masterOut.clear(numFrames);
     for (auto& b : buses_) {
         b.scratchBuffer.clear(numFrames);
@@ -370,6 +400,8 @@ dsp::AudioBuffer AudioGraph::renderOfflineToBuffer(SamplePos startPos,
                                                    SamplePos totalFrames,
                                                    BufferSize blockSize,
                                                    SamplePos maxTailFrames) {
+    auto guard = beginStructuralMutation();
+
     const auto prevMode = qualityMode();
     const uint32_t prevThresh = lowLatencyThreshold_.load(std::memory_order_acquire);
     setQualityMode(ProcessingQualityMode::HighQualityMix, prevThresh);
@@ -400,7 +432,7 @@ dsp::AudioBuffer AudioGraph::renderOfflineToBuffer(SamplePos startPos,
     while (rendered < maxTotal) {
         const BufferSize thisBlock = static_cast<BufferSize>(
             std::min<SamplePos>(blockSize, maxTotal - rendered));
-        processBlock(startPos + rendered, nullptr, blockOut, thisBlock, nullptr, nullptr);
+        processBlockInternal(startPos + rendered, nullptr, blockOut, thisBlock, nullptr, nullptr);
 
         const float* l = blockOut.channelData(0);
         const float* r = blockOut.channelData(1);

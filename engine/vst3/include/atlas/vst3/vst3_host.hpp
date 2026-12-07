@@ -34,6 +34,8 @@ public:
 
     [[nodiscard]] bool isLoaded() const noexcept;
     [[nodiscard]] std::string lastError() const;
+    [[nodiscard]] std::string bundlePath() const;
+    [[nodiscard]] std::string classUidHex() const;
     [[nodiscard]] std::vector<Vst3ParameterInfo> parameters() const;
 
     /// Native editor GUI hosting (Windows HWND / Linux X11).

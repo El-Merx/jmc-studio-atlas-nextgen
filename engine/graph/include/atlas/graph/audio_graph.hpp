@@ -33,6 +33,7 @@ struct BypassedPluginNotice {
 struct AudioClip {
     SamplePos timelineStart{0};
     ChannelCount channels{2};
+    std::string sourceFilePath;
     /// Planar audio data: samples[channel][frame]
     std::vector<std::vector<float>> samples;
 
@@ -70,6 +71,7 @@ struct TrackNode {
     /// Section 6: Backing/accompaniment tracks do not occupy audiovisual canvas slots.
     bool isBackingTrack{false};
     ChannelCount inputChannelOffset{0};
+    uint16_t recordChannels{1}; // 1 = mono, 2 = stereo
     float gainLinear{1.0f};
     float pan{0.0f};
 
@@ -96,7 +98,26 @@ class AudioGraph {
 public:
     static constexpr uint32_t kDefaultMaxPdcSamples = 32768;
 
+    /// Non-RT RAII guard for structural mutations (add/remove track, insert VST3, load take, offline render).
+    /// RT callback checks atomic counter wait-free and never blocks; UI thread waits for any in-flight block to exit.
+    struct ScopedMutation {
+        std::atomic<uint32_t>& depth;
+        std::atomic<bool>& rtActive;
+        ScopedMutation(std::atomic<uint32_t>& d, std::atomic<bool>& rt) noexcept : depth(d), rtActive(rt) {
+            depth.fetch_add(1, std::memory_order_acq_rel);
+            while (rtActive.load(std::memory_order_acquire)) {
+                // Spin-yield on non-RT UI thread until in-flight RT callback exits (typically <200 us)
+            }
+        }
+        ~ScopedMutation() { depth.fetch_sub(1, std::memory_order_acq_rel); }
+    };
+
+    [[nodiscard]] ScopedMutation beginStructuralMutation() noexcept {
+        return ScopedMutation(mutationDepth_, rtInProcessBlock_);
+    }
+
     void clear() {
+        auto guard = beginStructuralMutation();
         tracks_.clear();
         buses_.clear();
         masterInserts_.clear();
@@ -119,6 +140,8 @@ public:
     void attachDefaultSignalFx(size_t trackIndex, bool initiallyBypassed = true);
     /// Reorders an insert effect inside a track's FX chain.
     bool moveTrackInsert(size_t trackIndex, size_t fromIdx, size_t toIdx);
+    /// Removes an insert effect from a track's FX chain.
+    bool removeTrackInsert(size_t trackIndex, size_t insertIdx);
 
     void addMasterInsert(std::shared_ptr<dsp::IAudioProcessor> proc);
     void setMasterGainLinear(float gain) noexcept { masterGain_.store(gain, std::memory_order_release); }
@@ -170,6 +193,13 @@ public:
                             SamplePos maxTailFrames = 0);
 
 private:
+    void processBlockInternal(SamplePos timelinePos,
+                              const dsp::AudioBuffer* liveInputs,
+                              dsp::AudioBuffer& masterOut,
+                              BufferSize numFrames,
+                              core::RtTelemetry* telemetry,
+                              const midi::MidiBuffer* liveMidiInput) noexcept;
+
     [[nodiscard]] bool isTemporarilyBypassedForTracking(const dsp::IAudioProcessor& proc) const noexcept;
 
     SampleRate sampleRate_{48000.0};
@@ -185,6 +215,8 @@ private:
     std::atomic<double> bpm_{120.0};
     std::atomic<uint32_t> qualityMode_{static_cast<uint32_t>(ProcessingQualityMode::HighQualityMix)};
     std::atomic<uint32_t> lowLatencyThreshold_{144}; // 3.0 ms @ 48 kHz
+    std::atomic<uint32_t> mutationDepth_{0};
+    std::atomic<bool> rtInProcessBlock_{false};
 };
 
 } // namespace atlas::graph

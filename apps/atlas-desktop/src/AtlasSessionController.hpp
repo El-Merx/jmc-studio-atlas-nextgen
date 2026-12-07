@@ -16,52 +16,96 @@
 #include "atlas/video/unified_exporter.hpp"
 #include "atlas/video/video_capture_and_gpu.hpp"
 #include "atlas/video/video_compositor.hpp"
+#include "atlas/video/video_file_decoder.hpp"
 #include "atlas/vst3/plugin_registry.hpp"
 #include "atlas/vst3/vst3_host.hpp"
 
+#include <array>
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
 namespace atlas::ui {
 
 /// Real-time engine coordinator backing the CANVAS Qt 6 desktop UI.
-/// Every UI control invokes real engine methods here — zero simulated or disconnected controls.
+/// Every UI control invokes real engine methods here — zero synthetic preview/export frames
+/// and zero hardcoded 2x2 channel limits.
 class AtlasSessionController {
 public:
     AtlasSessionController();
     ~AtlasSessionController();
 
-    // Device & Engine Lifecycle
+    // Device & Engine Lifecycle (full multichannel I/O)
     [[nodiscard]] std::vector<audio::AudioDeviceInfo> listAudioDevices(const std::string& backendKey);
     bool openAudioEngine(const std::string& backendKey,
                          const std::string& deviceId,
                          SampleRate sr,
-                         BufferSize bufferSize);
+                         BufferSize bufferSize,
+                         ChannelCount requestedInputs = 0,
+                         ChannelCount requestedOutputs = 0);
     void closeAudioEngine();
     bool openAsioControlPanel();
 
-    // Transport
+    [[nodiscard]] ChannelCount activeInputChannels() const noexcept { return activeInputChannels_; }
+    [[nodiscard]] ChannelCount activeOutputChannels() const noexcept { return activeOutputChannels_; }
+
+    // Multichannel Track & Routing Management (RT-safe via ScopedMutation)
+    size_t addAudioTrack(const std::string& name, ChannelCount physicalInputStart = 0, uint16_t recordChannels = 1);
+    size_t addMidiTrack(const std::string& name);
+    bool setTrackInput(size_t trackIdx, ChannelCount physicalInputStart, uint16_t recordChannels);
+
+    // Real VST3 Effect & VSTi Instrument Management (RT-safe via ScopedMutation)
+    bool insertVst3Effect(size_t trackIdx,
+                          const std::string& bundlePath,
+                          const std::string& classUidHex = "",
+                          std::string* outError = nullptr);
+    bool removeTrackInsert(size_t trackIdx, size_t insertIdx);
+    bool moveTrackInsert(size_t trackIdx, size_t fromIdx, size_t toIdx);
+    bool loadVst3Instrument(size_t trackIdx,
+                            const std::string& bundlePath,
+                            const std::string& classUidHex = "",
+                            std::string* outError = nullptr);
+    bool openVst3Editor(size_t trackIdx, size_t insertIdx, void* nativeParentHandle);
+    bool openVst3InstrumentEditor(size_t trackIdx, void* nativeParentHandle);
+
+    // Transport & Non-Destructive Multitrack Recording (auto-imports recorded takes into timeline)
+    void setRecordingDirectory(std::string dir);
+    [[nodiscard]] const std::string& recordingDirectory() const noexcept { return recordingDir_; }
     void play();
     void stop();
     bool startRecording(uint32_t countInBars);
-    void stopRecording();
+    /// Stops recording, flushes WAVs, and automatically inserts latency-compensated takes into tracks.
+    std::vector<core::RecordedTakeInfo> stopRecording();
 
     // Tempo & Metronome
     void setBpm(double bpm);
     double tapTempo();
     void setMetronomeEnabled(bool enabled);
 
-    // Session & Reference Project
+    // Session & Project Persistence
     void createReferenceSession();
     bool saveProject(const std::string& path);
     bool loadProject(const std::string& path);
 
-    // Video & Export
+    // Real Audiovisual Engine (real file import/decode, proxy generation, live camera capture)
     void setVideoSettings(video::AspectRatioMode aspect, video::LayoutTemplate tpl, video::PreviewQuality preview);
+    bool importVideoClip(uint32_t slotIndex,
+                         const std::string& videoFilePath,
+                         bool generateProxy = true,
+                         std::string* outError = nullptr);
+    bool openLiveCamera(uint32_t slotIndex,
+                        const std::string& deviceId,
+                        uint32_t width = 640,
+                        uint32_t height = 360,
+                        double fps = 30.0,
+                        std::string* outError = nullptr);
+    void closeLiveCamera(uint32_t slotIndex);
+    void closeAllLiveCameras();
+
+    /// Renders a real preview frame from active live cameras and/or decoded real video files/proxies.
     video::VideoFrameRGBA renderVideoPreviewFrame();
+    /// Exports unified master using real decoded full-resolution video frames + real AudioGraph.
     video::UnifiedExportResult exportUnifiedMaster(const video::UnifiedExportSettings& settings);
 
     // Accessors
@@ -91,7 +135,14 @@ private:
     vst3::PluginRegistry pluginRegistry_;
     video::VideoCompositor videoCompositor_;
     std::vector<video::VideoClipTrack> videoClips_;
-    std::vector<video::VideoFrameRGBA> previewSourceFrames_;
+
+    std::array<std::unique_ptr<video::LiveCameraCapture>, video::VideoCompositor::kMaxSimultaneousTakes> liveCameras_;
+    std::array<video::VideoFrameRGBA, video::VideoCompositor::kMaxSimultaneousTakes> decodedSlotFrames_;
+
+    std::string recordingDir_{"."};
+    uint32_t takeCounter_{0};
+    ChannelCount activeInputChannels_{0};
+    ChannelCount activeOutputChannels_{0};
 
     std::unique_ptr<audio::IAudioBackend> backend_;
     std::atomic<uint64_t> activeBudgetUs_{5333};

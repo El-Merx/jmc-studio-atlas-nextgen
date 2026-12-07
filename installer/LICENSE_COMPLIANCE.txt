@@ -17,9 +17,11 @@ JMC Studio ATLAS (Next-Gen) — Third-Party License & Compliance Notices
    Users may replace the Qt 6 DLLs with compatible versions in accordance with
    LGPLv3. Official Qt source code: https://download.qt.io/official_releases/qt/
 
-3. FFmpeg (External/Optional LGPL Build) — GNU Lesser General Public License v2.1+
-   When used for MP4 export, JMC Studio ATLAS invokes LGPL-compliant FFmpeg
-   builds (without GPL/nonfree components). Source: https://ffmpeg.org/download.html
+3. FFmpeg (Bundled LGPL Shared Build) — GNU Lesser General Public License v2.1+
+   JMC Studio ATLAS bundles an official LGPL-only shared build of FFmpeg
+   (BtbN/FFmpeg-Builds win64-lgpl-shared, zero GPL/nonfree components).
+   Users may replace the FFmpeg DLLs/binaries in accordance with LGPLv2.1+.
+   Official source code: https://ffmpeg.org/download.html
 
 4. Steinberg ASIO Technology
    ASIO is a trademark and software of Steinberg Media Technologies GmbH.

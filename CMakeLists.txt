@@ -11,6 +11,7 @@ set(ATLAS_ASIO_SDK_DIR "" CACHE PATH "Optional path to Steinberg ASIO SDK root d
 
 if (ATLAS_BUILD_DESKTOP)
     find_package(Qt6 COMPONENTS Widgets QUIET)
+    find_package(Qt6 COMPONENTS Test QUIET)
 endif()
 
 # Use static CRT (/MT) only when building standalone CLI tools without Qt6 DLLs
@@ -45,6 +46,7 @@ add_library(atlas_vst3_pluginterfaces STATIC
     ${vst3_pluginterfaces_SOURCE_DIR}/base/ustring.cpp
     ${vst3_pluginterfaces_SOURCE_DIR}/base/conststringtable.cpp
 )
+set_target_properties(atlas_vst3_pluginterfaces PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(atlas_vst3_pluginterfaces PUBLIC "${CMAKE_BINARY_DIR}/vst3_inc")
 
 # ---------------------------------------------------------------------------
@@ -123,15 +125,16 @@ add_library(atlas_project STATIC
     engine/project/src/project_serializer.cpp
 )
 target_include_directories(atlas_project PUBLIC engine/project/include)
-target_link_libraries(atlas_project PUBLIC atlas_graph atlas_dsp atlas_midi atlas_core)
+target_link_libraries(atlas_project PUBLIC atlas_graph atlas_vst3 atlas_dsp atlas_midi atlas_core)
 atlas_apply_warnings(atlas_project)
 
 # ---------------------------------------------------------------------------
-# 6b. atlas_video (1-8 Video Compositor, A/V Sync, DXGI/MF Capture, Unified Exporter)
+# 6b. atlas_video (1-8 Video Compositor, A/V Sync, DXGI/MF Capture, File Decoder, Unified Exporter)
 # ---------------------------------------------------------------------------
 add_library(atlas_video STATIC
     engine/video/src/video_compositor.cpp
     engine/video/src/video_capture_win32.cpp
+    engine/video/src/video_file_decoder.cpp
     engine/video/src/unified_exporter.cpp
 )
 target_include_directories(atlas_video PUBLIC engine/video/include)
@@ -186,33 +189,78 @@ add_executable(atlas_plugin_scanner
 target_link_libraries(atlas_plugin_scanner PRIVATE atlas_vst3)
 atlas_apply_warnings(atlas_plugin_scanner)
 
+# ---------------------------------------------------------------------------
+# 8a. Real Steinberg VST3 3.8.1 Reference Plugin Bundle (Effect + MIDI Synth)
+# ---------------------------------------------------------------------------
+set(ATLAS_REF_VST3_BUNDLE_DIR "${CMAKE_BINARY_DIR}/plugins/AtlasRefPlugins.vst3")
+if (WIN32)
+    set(ATLAS_REF_VST3_BIN_DIR "${ATLAS_REF_VST3_BUNDLE_DIR}/Contents/x86_64-win")
+    set(ATLAS_REF_VST3_SUFFIX ".vst3")
+else()
+    set(ATLAS_REF_VST3_BIN_DIR "${ATLAS_REF_VST3_BUNDLE_DIR}/Contents/x86_64-linux")
+    set(ATLAS_REF_VST3_SUFFIX ".so")
+endif()
+
+add_library(AtlasRefPlugins MODULE
+    plugins/reference-vst3/atlas_ref_vst3.cpp
+    engine/vst3/src/vst3_iids.cpp
+)
+target_link_libraries(AtlasRefPlugins PRIVATE atlas_vst3_pluginterfaces)
+set_target_properties(AtlasRefPlugins PROPERTIES
+    PREFIX ""
+    SUFFIX "${ATLAS_REF_VST3_SUFFIX}"
+    LIBRARY_OUTPUT_DIRECTORY "${ATLAS_REF_VST3_BIN_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_DEBUG "${ATLAS_REF_VST3_BIN_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${ATLAS_REF_VST3_BIN_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${ATLAS_REF_VST3_BIN_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${ATLAS_REF_VST3_BIN_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${ATLAS_REF_VST3_BIN_DIR}"
+)
+
+# ---------------------------------------------------------------------------
+# 8b. Reusable Session Controller Library (pure C++20, shared by GUI & tests)
+# ---------------------------------------------------------------------------
+add_library(atlas_session_controller STATIC
+    apps/atlas-desktop/src/AtlasSessionController.cpp
+    apps/atlas-desktop/src/AtlasSessionController.hpp
+)
+target_include_directories(atlas_session_controller PUBLIC apps/atlas-desktop/src)
+target_link_libraries(atlas_session_controller PUBLIC
+    atlas_video
+    atlas_project
+    atlas_audio
+    atlas_graph
+    atlas_vst3
+    atlas_midi
+    atlas_core
+    atlas_dsp
+)
+atlas_apply_warnings(atlas_session_controller)
+
 if (Qt6_FOUND)
-    add_executable(JMCStudioAtlas
-        apps/atlas-desktop/src/main.cpp
-        apps/atlas-desktop/src/AtlasSessionController.cpp
+    add_library(atlas_desktop_ui STATIC
         apps/atlas-desktop/src/AtlasMainWindow.cpp
         apps/atlas-desktop/src/AtlasMainWindow.hpp
+    )
+    set_target_properties(atlas_desktop_ui PROPERTIES AUTOMOC ON)
+    target_include_directories(atlas_desktop_ui PUBLIC apps/atlas-desktop/src)
+    target_link_libraries(atlas_desktop_ui PUBLIC Qt6::Widgets atlas_session_controller)
+    atlas_apply_warnings(atlas_desktop_ui)
+
+    add_executable(JMCStudioAtlas
+        apps/atlas-desktop/src/main.cpp
     )
     set_target_properties(JMCStudioAtlas PROPERTIES
         AUTOMOC ON
         WIN32_EXECUTABLE ON
     )
-    target_link_libraries(JMCStudioAtlas PRIVATE
-        Qt6::Widgets
-        atlas_video
-        atlas_project
-        atlas_audio
-        atlas_graph
-        atlas_vst3
-        atlas_midi
-        atlas_core
-        atlas_dsp
-    )
+    target_link_libraries(JMCStudioAtlas PRIVATE atlas_desktop_ui)
+    add_dependencies(JMCStudioAtlas AtlasRefPlugins atlas_plugin_scanner)
     atlas_apply_warnings(JMCStudioAtlas)
 endif()
 
 # ---------------------------------------------------------------------------
-# 9. Cumulative Automated Tests (Stages 0 + 1 + 2 + 3 + 4)
+# 9. Cumulative Automated Tests (Stages 0 + 1 + 2 + 3 + 4 + 5 + 6 Audit)
 # ---------------------------------------------------------------------------
 if (ATLAS_BUILD_TESTS)
     enable_testing()
@@ -236,12 +284,34 @@ if (ATLAS_BUILD_TESTS)
         test_project_save_load_recovery
         test_video_compositor_and_sync
         test_unified_audio_video_export
+        test_session_controller_multichannel_record_overdub
+        test_unified_mp4_end_to_end
     )
 
     foreach(t ${ATLAS_TEST_TARGETS})
         add_executable(${t} tests/${t}.cpp)
-        target_link_libraries(${t} PRIVATE atlas_video atlas_project atlas_audio atlas_graph atlas_vst3 atlas_midi atlas_core atlas_dsp)
+        target_link_libraries(${t} PRIVATE atlas_session_controller)
+        target_compile_definitions(${t} PRIVATE
+            ATLAS_REF_VST3_BUNDLE_PATH="${ATLAS_REF_VST3_BUNDLE_DIR}"
+            ATLAS_PLUGIN_SCANNER_PATH="$<TARGET_FILE:atlas_plugin_scanner>"
+        )
+        add_dependencies(${t} AtlasRefPlugins atlas_plugin_scanner)
         atlas_apply_warnings(${t})
         add_test(NAME ${t} COMMAND ${t})
     endforeach()
+
+    if (Qt6_FOUND AND TARGET Qt6::Test)
+        add_executable(test_canvas_ui_workflows tests/test_canvas_ui_workflows.cpp)
+        set_target_properties(test_canvas_ui_workflows PROPERTIES AUTOMOC ON)
+        target_link_libraries(test_canvas_ui_workflows PRIVATE atlas_desktop_ui Qt6::Test)
+        target_compile_definitions(test_canvas_ui_workflows PRIVATE
+            ATLAS_REF_VST3_BUNDLE_PATH="${ATLAS_REF_VST3_BUNDLE_DIR}"
+        )
+        add_dependencies(test_canvas_ui_workflows AtlasRefPlugins atlas_plugin_scanner)
+        atlas_apply_warnings(test_canvas_ui_workflows)
+        add_test(NAME test_canvas_ui_workflows COMMAND test_canvas_ui_workflows)
+        set_tests_properties(test_canvas_ui_workflows PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        )
+    endif()
 endif()

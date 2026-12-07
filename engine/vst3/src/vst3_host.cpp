@@ -318,6 +318,8 @@ using ModuleExitFunc = bool (*)();
 
 struct Vst3PluginInstance::Impl {
     std::string pluginName{"VST3 Plugin"};
+    std::string bundlePath;
+    std::string classUidHex;
     std::string lastError;
     bool isInstrument{false};
     bool hasEventInput{false};
@@ -445,6 +447,8 @@ bool Vst3PluginInstance::load(const std::string& bundlePath, const std::string& 
         if (classUidHex.empty() || hex == classUidHex) {
             std::memcpy(targetCid, ci.cid, sizeof(Steinberg::TUID));
             impl_->pluginName = ci.name;
+            impl_->bundlePath = bundlePath;
+            impl_->classUidHex = hex;
             if (factory2) {
                 Steinberg::PClassInfo2 ci2{};
                 if (factory2->getClassInfo2(i, &ci2) == Steinberg::kResultOk) {
@@ -566,6 +570,8 @@ void Vst3PluginInstance::unload() {
 #endif
         impl_->moduleHandle = nullptr;
     }
+    impl_->bundlePath.clear();
+    impl_->classUidHex.clear();
 }
 
 bool Vst3PluginInstance::isLoaded() const noexcept {
@@ -573,6 +579,8 @@ bool Vst3PluginInstance::isLoaded() const noexcept {
 }
 
 std::string Vst3PluginInstance::lastError() const { return impl_->lastError; }
+std::string Vst3PluginInstance::bundlePath() const { return impl_->bundlePath; }
+std::string Vst3PluginInstance::classUidHex() const { return impl_->classUidHex; }
 std::string_view Vst3PluginInstance::name() const noexcept { return impl_->pluginName; }
 bool Vst3PluginInstance::acceptsMidi() const noexcept { return impl_->hasEventInput || impl_->isInstrument; }
 bool Vst3PluginInstance::isInstrument() const noexcept { return impl_->isInstrument; }

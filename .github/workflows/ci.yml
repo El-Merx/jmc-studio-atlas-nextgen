@@ -19,9 +19,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Qt 6 (Ubuntu)
+      - name: Install Qt 6 & FFmpeg (Ubuntu)
         if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq qt6-base-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qt6-base-dev ffmpeg
 
       - name: Install Qt 6.8 (Windows MSVC x64)
         if: matrix.os == 'windows-latest'
@@ -32,14 +32,27 @@ jobs:
           target: 'desktop'
           arch: 'win64_msvc2022_64'
 
+      - name: Download Official LGPL-Only FFmpeg Windows x64 Shared Build
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path third_party\ffmpeg-lgpl | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip" -OutFile "third_party\ffmpeg-lgpl.zip"
+          Expand-Archive -Path "third_party\ffmpeg-lgpl.zip" -DestinationPath "third_party\ffmpeg-lgpl" -Force
+          $binDir = (Get-ChildItem -Path "third_party\ffmpeg-lgpl" -Directory | Select-Object -First 1).FullName + "\bin"
+          echo "ATLAS_FFMPEG_BIN=$binDir" >> $env:GITHUB_ENV
+          echo "$binDir" >> $env:GITHUB_PATH
+
       - name: Configure CMake
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build Full ATLAS NextGen (Core + VST3 + DSP + Video + CANVAS Desktop)
+      - name: Build Full ATLAS NextGen (Core + Real VST3 + DSP + Video + CANVAS Desktop)
         run: cmake --build build --config Release
 
-      - name: Run All 18 Cumulative Automated Tests
-        run: ctest --test-dir build -C Release --output-on-failure --verbose --timeout 30
+      - name: Run All 21 Cumulative Automated Tests (Including Real VST3, Real MP4 E2E & Qt6 CANVAS UI)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build -C Release --output-on-failure --verbose --timeout 120
 
       - name: Run Stage 1 Diagnostic Self-Check (LoopbackSim)
         shell: bash
@@ -52,26 +65,50 @@ jobs:
             ./build/atlas_stage1_diag --backend sim --mode loopback --duration 2
           fi
 
-      - name: Stage Windows x64 Release & Build Definitive Setup.exe (Inno Setup 6)
+      - name: Stage Windows x64 Release (with Bundled LGPL FFmpeg & Reference VST3) & Build Setup.exe
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist\staging | Out-Null
+          New-Item -ItemType Directory -Force -Path dist\staging\plugins | Out-Null
           Copy-Item build\Release\JMCStudioAtlas.exe dist\staging\
           Copy-Item build\Release\atlas_plugin_scanner.exe dist\staging\
           Copy-Item build\Release\atlas_stage1_diag.exe dist\staging\
           Copy-Item installer\LICENSE_COMPLIANCE.txt dist\staging\
+          Copy-Item -Recurse -Force build\plugins\AtlasRefPlugins.vst3 dist\staging\plugins\
+          Copy-Item "$env:ATLAS_FFMPEG_BIN\*" dist\staging\
           windeployqt --release --no-translations --compiler-runtime dist\staging\JMCStudioAtlas.exe
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\atlas_setup.iss
           Get-ChildItem dist\JMCStudioAtlas_Setup_x64.exe
 
-      - name: Upload Definitive Windows x64 Installer (JMCStudioAtlas_Setup_x64.exe)
+      - name: Automated Silent Install -> Smoke Test (VST3 + WAV + Real MP4) -> Silent Uninstall
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $installDir = "C:\AtlasInstallVerify"
+          $smokeDir = "C:\AtlasSmokeOut"
+          Start-Process -FilePath "dist\JMCStudioAtlas_Setup_x64.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$installDir" -Wait -NoNewWindow
+          foreach ($req in @("JMCStudioAtlas.exe", "atlas_plugin_scanner.exe", "ffmpeg.exe", "ffprobe.exe", "plugins\AtlasRefPlugins.vst3")) {
+            if (-not (Test-Path "$installDir\$req")) { throw "Missing deployed artifact: $req" }
+          }
+          # Strip third_party FFmpeg from PATH to prove the installed app uses its own bundled FFmpeg
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notlike "*ffmpeg*" }) -join ';'
+          $env:QT_QPA_PLATFORM = "offscreen"
+          & "$installDir\JMCStudioAtlas.exe" --smoke-test "$smokeDir"
+          if ($LASTEXITCODE -ne 0) { throw "Installed JMCStudioAtlas.exe --smoke-test failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path "$smokeDir\smoke_master.mp4")) { throw "Smoke test did not produce smoke_master.mp4" }
+          Start-Process -FilePath "$installDir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -NoNewWindow
+          Start-Sleep -Seconds 2
+          if (Test-Path "$installDir\JMCStudioAtlas.exe") { throw "Uninstaller did not remove JMCStudioAtlas.exe" }
+          Write-Host "PASS: Silent install, bundled FFmpeg/VST3 smoke test, and silent uninstall verified!"
+
+      - name: Upload Audit-Verified Windows x64 Installer (JMCStudioAtlas_Setup_x64.exe)
         if: matrix.os == 'windows-latest'
         uses: actions/upload-artifact@v4
         with:
           name: JMCStudioAtlas-Windows-x64-Installer
           path: |
             dist/JMCStudioAtlas_Setup_x64.exe
+            docs/REQUIREMENTS_TRACEABILITY_MATRIX.md
             docs/STAGE1_UMC1820_VALIDATION_GUIDE.md
             docs/HARDWARE_VALIDATION_MATRIX.md
           retention-days: 90

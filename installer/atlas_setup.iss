@@ -2,7 +2,7 @@
 ; Produces a single definitive Setup.exe installer for Windows 10/11 x64.
 
 #define MyAppName "JMC Studio ATLAS"
-#define MyAppVersion "1.0.0-rc1"
+#define MyAppVersion "1.0.0-rc2"
 #define MyAppPublisher "JMC Studio"
 #define MyAppExeName "JMCStudioAtlas.exe"
 

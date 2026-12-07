@@ -87,6 +87,12 @@ AtlasMainWindow::~AtlasMainWindow() {
     controller_.closeAudioEngine();
 }
 
+void AtlasMainWindow::selectWorkspace(int index) {
+    if (navRail_ && index >= 0 && index < navRail_->count()) {
+        navRail_->setCurrentRow(index);
+    }
+}
+
 QWidget* AtlasMainWindow::buildTopTransportBar() {
     auto* bar = new QFrame(this);
     bar->setObjectName("TopTransportBar");
@@ -293,8 +299,13 @@ QWidget* AtlasMainWindow::buildRecordingWorkspace() {
             deviceCombo_->currentData().toString().toStdString(),
             srCombo_->currentText().toDouble(),
             static_cast<BufferSize>(bufferCombo_->currentText().toUInt()));
-        audioStatusLabel_->setText(ok ? "Motor de audio ACTIVO y sincronizado."
-                                      : "Error al abrir el dispositivo de audio seleccionado.");
+        audioStatusLabel_->setText(ok
+            ? QString("Motor ACTIVO (%1 IN / %2 OUT @ %3 Hz, %4 muestras).")
+                  .arg(controller_.activeInputChannels())
+                  .arg(controller_.activeOutputChannels())
+                  .arg(static_cast<int>(controller_.metadata().sampleRate))
+                  .arg(controller_.metadata().bufferSize)
+            : "Error al abrir el dispositivo de audio seleccionado.");
         refreshSystemDiagnostics();
     });
     connect(closeAudioBtn, &QPushButton::clicked, this, [this]() {
@@ -356,6 +367,8 @@ QWidget* AtlasMainWindow::buildEditVideoWorkspace() {
     avDriftSpin_->setSuffix(" ppm");
 
     auto* applyBtn = new QPushButton("Aplicar al Lienzo y Clip", ctrlBox);
+    auto* importVidBtn = new QPushButton("Importar Video Real...", ctrlBox);
+    auto* openCamBtn = new QPushButton("Conectar Cámara en Vivo", ctrlBox);
 
     form->addRow("Formato:", aspectCombo_);
     form->addRow("Plantilla:", layoutCombo_);
@@ -367,9 +380,38 @@ QWidget* AtlasMainWindow::buildEditVideoWorkspace() {
     form->addRow("Desfase A/V:", avOffsetSpin_);
     form->addRow("Deriva Reloj:", avDriftSpin_);
     form->addRow(applyBtn);
+    form->addRow(importVidBtn);
+    form->addRow(openCamBtn);
 
     lay->addWidget(previewBox, 1);
     lay->addWidget(ctrlBox);
+
+    connect(importVidBtn, &QPushButton::clicked, this, [this]() {
+        const QString p = QFileDialog::getOpenFileName(this, "Importar Video", "", "Videos (*.mp4 *.mov *.mkv *.avi)");
+        if (!p.isEmpty()) {
+            std::string err;
+            const uint32_t slot = static_cast<uint32_t>(videoSlotSpin_->value() - 1);
+            if (!controller_.importVideoClip(slot, p.toStdString(), true, &err)) {
+                QMessageBox::warning(this, "Importar Video", QString::fromStdString(err));
+            } else {
+                refreshVideoPreview();
+            }
+        }
+    });
+    connect(openCamBtn, &QPushButton::clicked, this, [this]() {
+        const auto cams = video::enumerateVideoCaptureDevices();
+        if (cams.empty()) {
+            QMessageBox::information(this, "Cámara en Vivo", "No se detectaron cámaras físicas ni virtuales (OBS/SCRCPY).");
+            return;
+        }
+        std::string err;
+        const uint32_t slot = static_cast<uint32_t>(videoSlotSpin_->value() - 1);
+        if (!controller_.openLiveCamera(slot, cams[0].id, 640, 360, 30.0, &err)) {
+            QMessageBox::warning(this, "Cámara en Vivo", QString::fromStdString(err));
+        } else {
+            refreshVideoPreview();
+        }
+    });
 
     connect(applyBtn, &QPushButton::clicked, this, [this]() {
         static const video::LayoutTemplate kTpls[] = {
@@ -485,11 +527,18 @@ QWidget* AtlasMainWindow::buildMixerWorkspace() {
     auto* w = new QWidget(this);
     auto* lay = new QVBoxLayout(w);
 
-    mixerTable_ = new QTableWidget(0, 7, w);
-    mixerTable_->setHorizontalHeaderLabels({"Canal", "Volumen", "Paneo", "Mute", "Solo", "Arm", "Monitor"});
+    auto* trackBar = new QHBoxLayout();
+    auto* addAudioBtn = new QPushButton("+ Pista Audio", w);
+    auto* addMidiBtn = new QPushButton("+ Pista MIDI / VSTi", w);
+    trackBar->addWidget(addAudioBtn);
+    trackBar->addWidget(addMidiBtn);
+    trackBar->addStretch();
+
+    mixerTable_ = new QTableWidget(0, 9, w);
+    mixerTable_->setHorizontalHeaderLabels({"Canal", "Entrada", "Modo", "Volumen", "Paneo", "Mute", "Solo", "Arm", "Monitor"});
     mixerTable_->horizontalHeader()->setStretchLastSection(true);
 
-    auto* fxBox = new QGroupBox("JMC SIGNAL FX (7 Efectos DSP Nativos — Disponibles por Defecto, Bypass Inicial)", w);
+    auto* fxBox = new QGroupBox("Cadena de Insertos (JMC SIGNAL FX + VST3 Externos)", w);
     auto* fxForm = new QFormLayout(fxBox);
     fxTrackCombo_ = new QComboBox(fxBox);
     fxSlotCombo_ = new QComboBox(fxBox);
@@ -501,15 +550,86 @@ QWidget* AtlasMainWindow::buildMixerWorkspace() {
     fxParam2Slider_ = new QSlider(Qt::Horizontal, fxBox);
     fxParam2Slider_->setRange(0, 100);
 
+    auto* fxActionsRow = new QHBoxLayout();
+    auto* moveUpBtn = new QPushButton("Subir Inserto", fxBox);
+    auto* moveDownBtn = new QPushButton("Bajar Inserto", fxBox);
+    auto* removeFxBtn = new QPushButton("Eliminar Inserto", fxBox);
+    auto* openEditorBtn = new QPushButton("Abrir Editor Nativo VST3", fxBox);
+    fxActionsRow->addWidget(moveUpBtn);
+    fxActionsRow->addWidget(moveDownBtn);
+    fxActionsRow->addWidget(removeFxBtn);
+    fxActionsRow->addWidget(openEditorBtn);
+
     fxForm->addRow("Pista:", fxTrackCombo_);
     fxForm->addRow("Efecto en Cadena:", fxSlotCombo_);
+    fxForm->addRow("Acciones:", fxActionsRow);
     fxForm->addRow("Estado:", fxBypassCheck_);
     fxForm->addRow("Parámetro 1:", fxParam0Slider_);
     fxForm->addRow("Parámetro 2:", fxParam1Slider_);
     fxForm->addRow("Parámetro 3:", fxParam2Slider_);
 
+    lay->addLayout(trackBar);
     lay->addWidget(mixerTable_, 1);
     lay->addWidget(fxBox);
+
+    connect(addAudioBtn, &QPushButton::clicked, this, [this]() {
+        const size_t n = controller_.graph().trackCount() + 1;
+        controller_.addAudioTrack("Audio " + std::to_string(n), 0, 1);
+        refreshMixerTable();
+        refreshFxInspector();
+        refreshSmartSessionTable();
+    });
+    connect(addMidiBtn, &QPushButton::clicked, this, [this]() {
+        const size_t n = controller_.graph().trackCount() + 1;
+        controller_.addMidiTrack("MIDI " + std::to_string(n));
+        refreshMixerTable();
+        refreshFxInspector();
+        refreshPianoRollTable();
+        refreshSmartSessionTable();
+    });
+
+    connect(moveUpBtn, &QPushButton::clicked, this, [this]() {
+        const int tid = fxTrackCombo_->currentIndex();
+        const int fid = fxSlotCombo_->currentIndex();
+        if (tid >= 0 && fid > 0) {
+            controller_.moveTrackInsert(static_cast<size_t>(tid), static_cast<size_t>(fid), static_cast<size_t>(fid - 1));
+            refreshFxInspector();
+            fxSlotCombo_->setCurrentIndex(fid - 1);
+        }
+    });
+    connect(moveDownBtn, &QPushButton::clicked, this, [this]() {
+        const int tid = fxTrackCombo_->currentIndex();
+        const int fid = fxSlotCombo_->currentIndex();
+        if (tid >= 0 && fid >= 0 && fid + 1 < fxSlotCombo_->count()) {
+            controller_.moveTrackInsert(static_cast<size_t>(tid), static_cast<size_t>(fid), static_cast<size_t>(fid + 1));
+            refreshFxInspector();
+            fxSlotCombo_->setCurrentIndex(fid + 1);
+        }
+    });
+    connect(removeFxBtn, &QPushButton::clicked, this, [this]() {
+        const int tid = fxTrackCombo_->currentIndex();
+        const int fid = fxSlotCombo_->currentIndex();
+        if (tid >= 0 && fid >= 0) {
+            controller_.removeTrackInsert(static_cast<size_t>(tid), static_cast<size_t>(fid));
+            refreshFxInspector();
+        }
+    });
+    connect(openEditorBtn, &QPushButton::clicked, this, [this]() {
+        const int tid = fxTrackCombo_->currentIndex();
+        const int fid = fxSlotCombo_->currentIndex();
+        if (tid >= 0 && fid >= 0) {
+            auto* hostDlg = new QWidget(nullptr, Qt::Window);
+            hostDlg->setAttribute(Qt::WA_DeleteOnClose);
+            hostDlg->setWindowTitle("Editor Nativo VST3");
+            hostDlg->resize(720, 480);
+            hostDlg->show();
+            if (!controller_.openVst3Editor(static_cast<size_t>(tid), static_cast<size_t>(fid),
+                                            reinterpret_cast<void*>(hostDlg->winId()))) {
+                hostDlg->close();
+                QMessageBox::information(this, "Editor VST3", "El inserto seleccionado no expone vista GUI nativa VST3.");
+            }
+        }
+    });
 
     auto applyFxUi = [this]() {
         const size_t tid = static_cast<size_t>(fxTrackCombo_->currentIndex());
@@ -581,9 +701,49 @@ QWidget* AtlasMainWindow::buildPluginBrowserWorkspace() {
     pluginTable_ = new QTableWidget(0, 5, w);
     pluginTable_->setHorizontalHeaderLabels({"Nombre", "Fabricante", "Tipo", "Estado", "Ruta"});
     pluginTable_->horizontalHeader()->setStretchLastSection(true);
+    pluginTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    pluginTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+
+    auto* insertRow = new QHBoxLayout();
+    pluginTargetTrackCombo_ = new QComboBox(w);
+    auto* insertFxBtn = new QPushButton("Insertar Efecto VST3 en Pista", w);
+    auto* loadInstBtn = new QPushButton("Cargar Instrumento VSTi en Pista", w);
+    insertRow->addWidget(new QLabel("Pista Destino:", w));
+    insertRow->addWidget(pluginTargetTrackCombo_);
+    insertRow->addWidget(insertFxBtn);
+    insertRow->addWidget(loadInstBtn);
+    insertRow->addStretch();
 
     lay->addLayout(row);
+    lay->addLayout(insertRow);
     lay->addWidget(pluginTable_, 1);
+
+    connect(insertFxBtn, &QPushButton::clicked, this, [this]() {
+        const int r = pluginTable_->currentRow();
+        const int tid = pluginTargetTrackCombo_->currentIndex();
+        if (r < 0 || tid < 0) return;
+        const QString uid = pluginTable_->item(r, 0)->data(Qt::UserRole).toString();
+        const QString path = pluginTable_->item(r, 4)->text();
+        std::string err;
+        if (!controller_.insertVst3Effect(static_cast<size_t>(tid), path.toStdString(), uid.toStdString(), &err)) {
+            QMessageBox::warning(this, "Insertar VST3", QString::fromStdString(err));
+        } else {
+            refreshFxInspector();
+        }
+    });
+    connect(loadInstBtn, &QPushButton::clicked, this, [this]() {
+        const int r = pluginTable_->currentRow();
+        const int tid = pluginTargetTrackCombo_->currentIndex();
+        if (r < 0 || tid < 0) return;
+        const QString uid = pluginTable_->item(r, 0)->data(Qt::UserRole).toString();
+        const QString path = pluginTable_->item(r, 4)->text();
+        std::string err;
+        if (!controller_.loadVst3Instrument(static_cast<size_t>(tid), path.toStdString(), uid.toStdString(), &err)) {
+            QMessageBox::warning(this, "Cargar VSTi", QString::fromStdString(err));
+        } else {
+            refreshSmartSessionTable();
+        }
+    });
 
     connect(pluginSearchEdit_, &QLineEdit::textChanged, this, [this]() { refreshPluginTable(); });
     connect(pluginInstOnlyCheck_, &QCheckBox::toggled, this, [this]() { refreshPluginTable(); });
@@ -692,17 +852,42 @@ void AtlasMainWindow::refreshMixerTable() {
     mixerTable_->setRowCount(static_cast<int>(g.trackCount()));
     fxTrackCombo_->blockSignals(true);
     midiTrackCombo_->blockSignals(true);
+    if (pluginTargetTrackCombo_) pluginTargetTrackCombo_->blockSignals(true);
     fxTrackCombo_->clear();
     midiTrackCombo_->clear();
+    if (pluginTargetTrackCombo_) pluginTargetTrackCombo_->clear();
 
     for (size_t i = 0; i < g.trackCount(); ++i) {
         const auto& t = g.track(i);
         fxTrackCombo_->addItem(QString::fromStdString(t.name));
         midiTrackCombo_->addItem(QString::fromStdString(t.name));
+        if (pluginTargetTrackCombo_) pluginTargetTrackCombo_->addItem(QString::fromStdString(t.name));
 
         mixerTable_->setItem(static_cast<int>(i), 0, new QTableWidgetItem(QString::fromStdString(t.name)));
-        mixerTable_->setItem(static_cast<int>(i), 1, new QTableWidgetItem(QString::number(t.gainLinear, 'f', 2)));
-        mixerTable_->setItem(static_cast<int>(i), 2, new QTableWidgetItem(QString::number(t.pan, 'f', 2)));
+
+        auto* inSpin = new QSpinBox(mixerTable_);
+        inSpin->setRange(1, 64);
+        inSpin->setPrefix("IN ");
+        inSpin->setValue(static_cast<int>(t.inputChannelOffset) + 1);
+        connect(inSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [this, i](int v) {
+            if (i < controller_.graph().trackCount()) {
+                controller_.setTrackInput(i, static_cast<ChannelCount>(v - 1), controller_.graph().track(i).recordChannels);
+            }
+        });
+        mixerTable_->setCellWidget(static_cast<int>(i), 1, inSpin);
+
+        auto* modeCombo = new QComboBox(mixerTable_);
+        modeCombo->addItems({"Mono", "Estéreo"});
+        modeCombo->setCurrentIndex(t.recordChannels >= 2 ? 1 : 0);
+        connect(modeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, i](int idx) {
+            if (i < controller_.graph().trackCount()) {
+                controller_.setTrackInput(i, controller_.graph().track(i).inputChannelOffset, idx == 1 ? 2 : 1);
+            }
+        });
+        mixerTable_->setCellWidget(static_cast<int>(i), 2, modeCombo);
+
+        mixerTable_->setItem(static_cast<int>(i), 3, new QTableWidgetItem(QString::number(t.gainLinear, 'f', 2)));
+        mixerTable_->setItem(static_cast<int>(i), 4, new QTableWidgetItem(QString::number(t.pan, 'f', 2)));
 
         auto makeToggle = [&](bool init, auto setter) {
             auto* cb = new QCheckBox(mixerTable_);
@@ -710,14 +895,15 @@ void AtlasMainWindow::refreshMixerTable() {
             connect(cb, &QCheckBox::toggled, this, setter);
             return cb;
         };
-        mixerTable_->setCellWidget(static_cast<int>(i), 3, makeToggle(t.mute, [this, i](bool v) { controller_.graph().track(i).mute = v; }));
-        mixerTable_->setCellWidget(static_cast<int>(i), 4, makeToggle(t.solo, [this, i](bool v) { controller_.graph().track(i).solo = v; }));
-        mixerTable_->setCellWidget(static_cast<int>(i), 5, makeToggle(t.recordArmed, [this, i](bool v) { controller_.graph().track(i).recordArmed = v; }));
-        mixerTable_->setCellWidget(static_cast<int>(i), 6, makeToggle(t.inputMonitoring, [this, i](bool v) { controller_.graph().track(i).inputMonitoring = v; }));
+        mixerTable_->setCellWidget(static_cast<int>(i), 5, makeToggle(t.mute, [this, i](bool v) { controller_.graph().track(i).mute = v; }));
+        mixerTable_->setCellWidget(static_cast<int>(i), 6, makeToggle(t.solo, [this, i](bool v) { controller_.graph().track(i).solo = v; }));
+        mixerTable_->setCellWidget(static_cast<int>(i), 7, makeToggle(t.recordArmed, [this, i](bool v) { controller_.graph().track(i).recordArmed = v; }));
+        mixerTable_->setCellWidget(static_cast<int>(i), 8, makeToggle(t.inputMonitoring, [this, i](bool v) { controller_.graph().track(i).inputMonitoring = v; }));
     }
 
     fxTrackCombo_->blockSignals(false);
     midiTrackCombo_->blockSignals(false);
+    if (pluginTargetTrackCombo_) pluginTargetTrackCombo_->blockSignals(false);
 }
 
 void AtlasMainWindow::refreshFxInspector() {
@@ -774,7 +960,9 @@ void AtlasMainWindow::refreshPluginTable() {
         true);
     pluginTable_->setRowCount(static_cast<int>(list.size()));
     for (size_t i = 0; i < list.size(); ++i) {
-        pluginTable_->setItem(static_cast<int>(i), 0, new QTableWidgetItem(QString::fromStdString(list[i].name)));
+        auto* nameItem = new QTableWidgetItem(QString::fromStdString(list[i].name));
+        nameItem->setData(Qt::UserRole, QString::fromStdString(list[i].uidHex));
+        pluginTable_->setItem(static_cast<int>(i), 0, nameItem);
         pluginTable_->setItem(static_cast<int>(i), 1, new QTableWidgetItem(QString::fromStdString(list[i].vendor)));
         pluginTable_->setItem(static_cast<int>(i), 2, new QTableWidgetItem(list[i].isInstrument ? "Instrumento" : "Efecto"));
         pluginTable_->setItem(static_cast<int>(i), 3, new QTableWidgetItem(list[i].quarantined ? "CUARENTENA" : "OK"));

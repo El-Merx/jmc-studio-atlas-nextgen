@@ -27,6 +27,9 @@ public:
     explicit AtlasMainWindow(QWidget* parent = nullptr);
     ~AtlasMainWindow() override;
 
+    AtlasSessionController& controller() noexcept { return controller_; }
+    void selectWorkspace(int index);
+
 private:
     QWidget* buildTopTransportBar();
     QWidget* buildHomeWorkspace();
@@ -108,6 +111,7 @@ private:
     // VST3 Browser workspace
     QLineEdit* pluginSearchEdit_{nullptr};
     QCheckBox* pluginInstOnlyCheck_{nullptr};
+    QComboBox* pluginTargetTrackCombo_{nullptr};
     QTableWidget* pluginTable_{nullptr};
 
     // Export workspace

@@ -1,13 +1,35 @@
 #include "atlas/video/unified_exporter.hpp"
 #include "atlas/video/video_capture_and_gpu.hpp"
+#include "atlas/video/video_file_decoder.hpp"
 
 #include <cstdio>
+#ifndef _WIN32
+#include <csignal>
+#endif
 #include <filesystem>
-#include <fstream>
 
 namespace fs = std::filesystem;
 
 namespace atlas::video {
+
+namespace {
+FILE* openWritePipe(const std::string& cmd) {
+#ifdef _WIN32
+    return _popen(cmd.c_str(), "wb");
+#else
+    return popen(cmd.c_str(), "w");
+#endif
+}
+
+int closePipe(FILE* p) {
+    if (!p) return -1;
+#ifdef _WIN32
+    return _pclose(p);
+#else
+    return pclose(p);
+#endif
+}
+} // namespace
 
 UnifiedExportResult UnifiedMasterExporter::exportSession(graph::AudioGraph& audioGraph,
                                                          const std::vector<VideoClipTrack>& videoClips,
@@ -46,8 +68,8 @@ UnifiedExportResult UnifiedMasterExporter::exportSession(graph::AudioGraph& audi
     }
 
     // -----------------------------------------------------------------------
-    // STEP 2: Full-Resolution Video Composition + Mux with Exact Master WAV
-    //         (Preview proxy quality NEVER affects final export!)
+    // STEP 2: Streaming Pipe Full-Resolution Video Composition + Master WAV Mux
+    //         ZERO massive temporary .rgba files on disk; bounded single-frame RAM!
     // -----------------------------------------------------------------------
     VideoCompositor compositor;
     compositor.setCanvas(settings.aspect, settings.layout, PreviewQuality::Full);
@@ -56,6 +78,7 @@ UnifiedExportResult UnifiedMasterExporter::exportSession(graph::AudioGraph& audi
     const uint32_t fps = (settings.fps == 60) ? 60u : 30u;
 
     const double sr = audioGraph.sampleRate() > 0.0 ? audioGraph.sampleRate() : 48000.0;
+    const double startSec = static_cast<double>(settings.rangeStartSample) / sr;
     const double durationSec = static_cast<double>(settings.rangeTotalSamples) / sr;
     const uint32_t totalVideoFrames = std::max<uint32_t>(1u, static_cast<uint32_t>(durationSec * fps + 0.5));
 
@@ -63,64 +86,66 @@ UnifiedExportResult UnifiedMasterExporter::exportSession(graph::AudioGraph& audi
     const std::string encoder = !settings.preferredEncoder.empty()
                                     ? settings.preferredEncoder
                                     : hwCaps.preferredVideoEncoder;
-    res.usedVideoEncoder = encoder;
+    const std::string ffmpegExe = (settings.ffmpegExecutable.empty() || settings.ffmpegExecutable == "ffmpeg")
+                                      ? resolveBundledToolPath("ffmpeg")
+                                      : settings.ffmpegExecutable;
 
-    // Compose raw RGBA stream into temporary file for clean FFmpeg muxing with master WAV
-    const std::string rawVideoPath = settings.outputPath + ".atlas_video_tmp.rgba";
-    {
-        std::ofstream rawOut(rawVideoPath, std::ios::binary | std::ios::trunc);
-        if (!rawOut.is_open()) {
-            res.errorMessage = "Could not open temporary raw video buffer.";
-            return res;
-        }
-        VideoFrameRGBA composed;
-        composed.allocate(outW, outH);
-        std::vector<const VideoFrameRGBA*> slotFrames;
-
-        for (uint32_t f = 0; f < totalVideoFrames; ++f) {
-            const double tSec = static_cast<double>(f) / static_cast<double>(fps);
-            slotFrames.clear();
-            if (frameProvider) {
-                frameProvider(tSec, slotFrames);
-            }
-            compositor.composeFrame(slotFrames, videoClips, composed);
-            rawOut.write(reinterpret_cast<const char*>(composed.pixels.data()),
-                         static_cast<std::streamsize>(composed.pixels.size()));
-        }
-        res.renderedVideoFrames = totalVideoFrames;
-    }
-
-    // Try preferred encoder first, then fallback to CPU mpeg4/openh264 if HW encoder unavailable
+    // Candidate encoders (HW accelerated first -> LGPL/BSD CPU fallback)
     std::vector<std::string> encoderCandidates = {encoder};
     if (encoder != "libopenh264") encoderCandidates.push_back("libopenh264");
     encoderCandidates.push_back("mpeg4");
 
+    VideoFrameRGBA composed;
+    composed.allocate(outW, outH);
+    std::vector<const VideoFrameRGBA*> slotFrames;
+
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     bool muxOk = false;
     for (const auto& enc : encoderCandidates) {
-        std::string cmd = "\"" + settings.ffmpegExecutable + "\" -y -loglevel error"
+        std::string cmd = "\"" + ffmpegExe + "\" -y -loglevel error"
                           " -f rawvideo -pixel_format rgba -video_size " +
                           std::to_string(outW) + "x" + std::to_string(outH) +
                           " -framerate " + std::to_string(fps) +
-                          " -i \"" + rawVideoPath + "\""
+                          " -i pipe:0"
                           " -i \"" + masterWavPath + "\""
                           " -c:v " + enc + " -pix_fmt yuv420p"
                           " -c:a aac -b:a 320k -shortest \"" + settings.outputPath + "\"";
 #ifdef _WIN32
         cmd = "\"" + cmd + "\"";
 #endif
-        if (std::system(cmd.c_str()) == 0) {
+        FILE* pipe = openWritePipe(cmd);
+        if (!pipe) continue;
+
+        bool writeOk = true;
+        for (uint32_t f = 0; f < totalVideoFrames; ++f) {
+            const double tSec = startSec + (static_cast<double>(f) / static_cast<double>(fps));
+            slotFrames.clear();
+            if (frameProvider) {
+                frameProvider(tSec, slotFrames);
+            }
+            compositor.composeFrame(slotFrames, videoClips, composed);
+            const size_t written = std::fwrite(composed.pixels.data(), 1, composed.pixels.size(), pipe);
+            if (written != composed.pixels.size()) {
+                writeOk = false;
+                break;
+            }
+        }
+        const int rc = closePipe(pipe);
+        if (writeOk && rc == 0) {
             res.usedVideoEncoder = enc;
+            res.renderedVideoFrames = totalVideoFrames;
             muxOk = true;
             break;
         }
     }
 
     std::error_code ec;
-    fs::remove(rawVideoPath, ec);
     fs::remove(masterWavPath, ec);
 
     if (!muxOk) {
-        res.errorMessage = "FFmpeg MP4 muxing failed (ensure LGPL ffmpeg binary is available on PATH).";
+        res.errorMessage = "Streaming FFmpeg MP4 muxing failed (resolved binary: " + ffmpegExe + ").";
         return res;
     }
 

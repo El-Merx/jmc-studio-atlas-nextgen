@@ -55,7 +55,7 @@ bool readWavFloat(const std::string& path, WavFileData& outData) {
             }
             foundFmt = true;
         } else if (std::memcmp(chunkId, "data", 4) == 0) {
-            if (!foundFmt || audioFormat != 3 || bitsPerSample != 32 || channels == 0) {
+            if (!foundFmt || (audioFormat != 3 && audioFormat != 0xFFFE) || bitsPerSample != 32 || channels == 0) {
                 return false;
             }
             const size_t totalFloats = chunkSize / sizeof(float);
@@ -63,7 +63,8 @@ bool readWavFloat(const std::string& path, WavFileData& outData) {
             in.read(reinterpret_cast<char*>(interleaved.data()), static_cast<std::streamsize>(chunkSize));
             foundData = true;
         } else {
-            in.seekg(static_cast<std::streamoff>(chunkSize), std::ios::cur);
+            const uint32_t padded = chunkSize + (chunkSize & 1u);
+            in.seekg(static_cast<std::streamoff>(padded), std::ios::cur);
         }
     }
 

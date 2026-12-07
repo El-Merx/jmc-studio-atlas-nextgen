@@ -86,20 +86,28 @@ jobs:
         run: |
           $installDir = "C:\AtlasInstallVerify"
           $smokeDir = "C:\AtlasSmokeOut"
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
           Start-Process -FilePath "dist\JMCStudioAtlas_Setup_x64.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$installDir" -Wait -NoNewWindow
           foreach ($req in @("JMCStudioAtlas.exe", "atlas_plugin_scanner.exe", "ffmpeg.exe", "ffprobe.exe", "plugins\AtlasRefPlugins.vst3")) {
             if (-not (Test-Path "$installDir\$req")) { throw "Missing deployed artifact: $req" }
           }
-          # Strip third_party FFmpeg from PATH to prove the installed app uses its own bundled FFmpeg
-          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notlike "*ffmpeg*" }) -join ';'
-          $env:QT_QPA_PLATFORM = "offscreen"
-          & "$installDir\JMCStudioAtlas.exe" --smoke-test "$smokeDir"
-          if ($LASTEXITCODE -ne 0) { throw "Installed JMCStudioAtlas.exe --smoke-test failed with exit code $LASTEXITCODE" }
+          # Strip third_party FFmpeg & Qt SDK from PATH/env to prove 100% self-contained deployment
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notlike "*ffmpeg*" -and $_ -notlike "*Qt*" }) -join ';'
+          Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+          $proc = Start-Process -FilePath "$installDir\JMCStudioAtlas.exe" `
+            -ArgumentList "--smoke-test","$smokeDir" `
+            -RedirectStandardOutput "$smokeDir\stdout.log" `
+            -RedirectStandardError "$smokeDir\stderr.log" `
+            -Wait -PassThru
+          if (Test-Path "$smokeDir\stdout.log") { Get-Content "$smokeDir\stdout.log" }
+          if (Test-Path "$smokeDir\stderr.log") { Get-Content "$smokeDir\stderr.log" }
+          if ($proc.ExitCode -ne 0) { throw "Installed JMCStudioAtlas.exe --smoke-test failed with exit code $($proc.ExitCode)" }
           if (-not (Test-Path "$smokeDir\smoke_master.mp4")) { throw "Smoke test did not produce smoke_master.mp4" }
           Start-Process -FilePath "$installDir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -NoNewWindow
           Start-Sleep -Seconds 2
           if (Test-Path "$installDir\JMCStudioAtlas.exe") { throw "Uninstaller did not remove JMCStudioAtlas.exe" }
-          Write-Host "PASS: Silent install, bundled FFmpeg/VST3 smoke test, and silent uninstall verified!"
+          Write-Host "PASS: Silent install, self-contained Qt6/FFmpeg/VST3 smoke test, and silent uninstall verified!"
 
       - name: Upload Audit-Verified Windows x64 Installer (JMCStudioAtlas_Setup_x64.exe)
         if: matrix.os == 'windows-latest'

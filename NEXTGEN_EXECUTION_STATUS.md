@@ -6,9 +6,9 @@ Build/test: `cmake -S . -B /tmp/b -G Ninja -DCMAKE_CXX_FLAGS="-fsanitize=address
 Forbidden: any legacy ATLAS engine reference. Single final installer `JMCStudioAtlas_NEXTGEN_Setup_x64.exe` only.
 
 ## Findings status (✔ fixed+tested, ◐ partial, ✘ pending)
-CRIT: 01✔ 02✔ 03✔ 04✔(UI slot cam combo in Phase 5) 05✔(TSan 0 warnings!) 06✔ 07✔(host+scanner done; UI Vst3EditorDialog/VSTi btn in Phase 5) 08✔(in-process libav MP4, tail preserved; Windows HW encoders physical-pending) 09✘ 10✔
-HIGH: 01✔(D3D11 HLSL + tiled CPU; Qt GPU viewport in Phase 5) 02✔(Win32 Exclusive+PCM16/24+AUTOCONVERTPCM; physical Win test pending) 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample; UI import button in Phase 5) 06✔(ASIO/WASAPI formats+reset+pollDeviceHealthAndRecover) 07✔(Master/Bus/Metronome Out 1..12 + JSON v2) 08✔(streaming WAV + realtime bounce flag) 09✘ 10✘
-MED: 01✔ 02✔ 03✔(engine+persist done; UI sliders in Phase 5) 04✔(TripleBuffer TempoMap + MidiClip + SMF + JSON v2) 05◐(proxiesDir done; async UI workers in Phase 5) 06◐(main.cpp smoke-test remaining)   LOW: 01◐ 02✔ 03✔ 04✘
+CRIT: 01✔ 02✔ 03✔ 04✔ 05✔(TSan 0 warnings!) 06✔ 07✔(host+scanner+Vst3EditorDialog/VSTi UI) 08✔(in-process libav MP4, tail preserved; Win HW encoders physical-pending) 09✔(CANVAS Timeline/PianoRoll/DynamicFX/QSignalBlocker/Routing/AsyncExport/Autosave/About) 10✔
+HIGH: 01✔(D3D11 HLSL + tiled CPU + live CANVAS viewport) 02✔(Win32 Exclusive+PCM16/24+AUTOCONVERTPCM+split UI; physical Win test pending) 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample+UI import) 06✔ 07✔(Master/Bus/Metronome Out 1..12 + UI + JSON v2) 08✔(streaming WAV + realtime bounce UI) 09◐(About/Licenses UI done; installer licenses+ISS next) 10◐(test_canvas_ui_workflows real QtTest done; metronome/mp4/8-video 1080p E2E next)
+MED: 01✔ 02✔ 03✔(engine+persist+full UI inspector) 04✔(TripleBuffer TempoMap+TimeSig UI+MidiClip+SMF+JSON v2) 05✔(proxiesDir+async scan/export QThread) 06✔(zero std::system!)   LOW: 01✔ 02✔ 03✔ 04✘
 
 ## Phases
 Phase 0 (safety/paths/hygiene): in progress. Phase 1..6: pending (see roadmap in prior plan: audio engine, VST3, video/AV record, persistence/export, CANVAS UI, E2E+installer).
@@ -72,3 +72,11 @@ Next exact action: Push to trigger Linux+Windows CI verification; then implement
 - `video_capture_win32.cpp`: added `#include <mferror.h>` (fixes only Windows MSVC error from CI run `47898969852`).
 - Verification: **32/32 CTest PASS (ASan+UBSan, 0 warnings)** + **`test_rt_concurrency_tsan` PASS under ThreadSanitizer (`-fsanitize=thread`, 0 warnings!)**.
 Next exact action: Batch 9 — CRIT-09 complete CANVAS professional UI + real QtTest UI suite + remove `std::system` in `main.cpp`.
+
+## Update (batch 9 — CRIT-09 Complete CANVAS UI, MED-03/05/06, LOW-01, Real QtTest UI Suite)
+- `TimelineArrangerWidget`: real multitrack audio waveform min/max rendering, MIDI note previews, video slot tracks, Shift+Click volume automation breakpoints, interactive playhead seek, clip drag-to-move, clip split at playhead (`S`).
+- `PianoRollCanvasWidget`: real 2D Piano Roll with vertical audition keyboard, quantizable musical grid, note add/drag/resize/delete, and velocity lane.
+- `AtlasMainWindow`: complete CANVAS UI with Time Signature & TempoMap bar.beat timecode, separate WASAPI In/Out device combos, manual buffer selector, MIDI Input selector, per-slot (`1..8`) camera/SCRCPY assignment & record-arm, full Video Transform/Color/Calibration inspector, Mixer + Audio/Stem import + Bus/Master/Metronome Out 1..12 routing, Dynamic FX Inspector with `QSignalBlocker` (anti-corruption verified!) + safe `Vst3EditorDialog`, async QThread VST3 scan & export, 60s rolling autosave, and About/Licenses dialog.
+- `apps/atlas-desktop/src/main.cpp`: eliminated last `std::system(ffmpeg)` call in `--smoke-test` (now uses in-process `AvMp4Writer`, **MED-06 100% closed**).
+- `test_canvas_ui_workflows`: rewritten with real QtTest widget interactions (Transport Play/Stop/BPM/3-4, FX Inspector QSignalBlocker anti-corruption, PianoRoll click-insert, Timeline clip split, Export real-time bounce toggle) — PASS + `JMCStudioAtlas --smoke-test` PASS.
+Next exact action: Batch 10 — HIGH-10 strengthen weak tests (`test_metronome_tap_tempo`, `test_unified_mp4_end_to_end`) + Phase 6 Reference 8-Video 1080p Full Production E2E & Benchmarks (4 & 8 videos @ 1080p, 256 & 512 buffers), then Batch 11 — HIGH-09/LOW-04 installer & docs + final RC build.

@@ -1,5 +1,6 @@
 #include "AtlasMainWindow.hpp"
 
+#include "atlas/video/av_mp4_writer.hpp"
 #include "atlas/video/video_file_decoder.hpp"
 
 #include <QApplication>
@@ -65,18 +66,37 @@ int runSmokeTest(const std::string& outDirStr) {
         return 15;
     }
 
-    // Verify bundled FFmpeg + real MP4 export + decode probe
-    const std::string ffmpegBin = atlas::video::resolveBundledToolPath("ffmpeg");
+    // Generate real MP4 input in-process via native libav AvMp4Writer (zero std::system / ffmpeg.exe)
     const std::string srcVid = (outDir / "smoke_input.mp4").string();
-    std::string genCmd = "\"" + ffmpegBin +
-        "\" -y -loglevel error -f lavfi -i testsrc2=size=320x180:rate=30:duration=1 -c:v mpeg4 -pix_fmt yuv420p \"" +
-        srcVid + "\"";
-#ifdef _WIN32
-    genCmd = "\"" + genCmd + "\"";
-#endif
-    if (std::system(genCmd.c_str()) != 0 || !fs::exists(srcVid, ec)) {
-        std::cerr << "[SMOKE] Bundled FFmpeg failed to generate test video (" << ffmpegBin << ").\n";
-        return 16;
+    {
+        atlas::video::AvMp4Writer writer;
+        atlas::video::AvMp4Config cfg;
+        cfg.path = srcVid;
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.fps = 30;
+        cfg.audioChannels = 0;
+        if (!writer.open(cfg)) {
+            std::cerr << "[SMOKE] Native AvMp4Writer failed to open test video.\n";
+            return 16;
+        }
+        std::vector<uint8_t> rgba(320u * 180u * 4u, 255u);
+        for (int f = 0; f < 30; ++f) {
+            for (size_t i = 0; i < rgba.size(); i += 4) {
+                rgba[i + 0] = static_cast<uint8_t>((f * 8) & 0xFF);
+                rgba[i + 1] = 120;
+                rgba[i + 2] = 200;
+                rgba[i + 3] = 255;
+            }
+            if (!writer.writeVideoRGBA(rgba.data())) {
+                std::cerr << "[SMOKE] Native AvMp4Writer failed writing frame.\n";
+                return 16;
+            }
+        }
+        if (!writer.close() || !fs::exists(srcVid, ec)) {
+            std::cerr << "[SMOKE] Native AvMp4Writer failed to finalize test video.\n";
+            return 16;
+        }
     }
 
     std::string vidErr;

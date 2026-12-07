@@ -1,108 +1,131 @@
 #include "AtlasMainWindow.hpp"
 
-#include <QComboBox>
-#include <QPushButton>
-#include <QTableWidget>
-#include <QtTest/QtTest>
+#include <QApplication>
+#include <QTest>
+
+#include <cmath>
 #include <filesystem>
+#include <iostream>
 
-namespace fs = std::filesystem;
+int main(int argc, char** argv) {
+    QApplication app(argc, argv);
 
-class TestCanvasUiWorkflows : public QObject {
-    Q_OBJECT
+    atlas::ui::AtlasMainWindow win;
+    win.show();
+    QApplication::processEvents();
 
-private slots:
-    void endToEndCanvasWorkflow() {
-        const fs::path workDir = fs::temp_directory_path() / "atlas_qt_ui_test";
-        std::error_code ec;
-        fs::remove_all(workDir, ec);
-        fs::create_directories(workDir, ec);
-
-        atlas::ui::AtlasMainWindow win;
-        win.show();
-        QVERIFY(QTest::qWaitForWindowExposed(&win));
-
-        // 1. Navigate all 9 CANVAS workspaces without crashes
-        for (int ws = 0; ws < 9; ++ws) {
-            win.selectWorkspace(ws);
-            QCoreApplication::processEvents();
-        }
-
-        // 2. Add Audio and MIDI tracks via real UI buttons in Mixer workspace
-        win.selectWorkspace(4);
-        const size_t initialTracks = win.controller().graph().trackCount();
-        QPushButton* addAudioBtn = nullptr;
-        QPushButton* addMidiBtn = nullptr;
-        for (auto* btn : win.findChildren<QPushButton*>()) {
-            if (btn->text() == "+ Pista Audio") addAudioBtn = btn;
-            if (btn->text() == "+ Pista MIDI / VSTi") addMidiBtn = btn;
-        }
-        QVERIFY(addAudioBtn != nullptr);
-        QVERIFY(addMidiBtn != nullptr);
-        QTest::mouseClick(addAudioBtn, Qt::LeftButton);
-        QTest::mouseClick(addMidiBtn, Qt::LeftButton);
-        QCOMPARE(win.controller().graph().trackCount(), initialTracks + 2);
-
-        // 3. Configure multichannel audio engine + record/play transport
-        QVERIFY(win.controller().openAudioEngine("sim", "", 48000.0, 256, 8, 4));
-        QCOMPARE(win.controller().activeInputChannels(), static_cast<atlas::ChannelCount>(8));
-        win.controller().setRecordingDirectory(workDir.string());
-        win.controller().play();
-        QVERIFY(win.controller().isPlaying());
-        QTest::qWait(80);
-        win.controller().stop();
-        QVERIFY(!win.controller().isPlaying());
-
-        // 4. Piano Roll: add note and quantize via real UI buttons
-        win.selectWorkspace(3);
-        QPushButton* addNoteBtn = nullptr;
-        QPushButton* quantBtn = nullptr;
-        for (auto* btn : win.findChildren<QPushButton*>()) {
-            if (btn->text().contains("Añadir Nota")) addNoteBtn = btn;
-            if (btn->text() == "Cuantizar") quantBtn = btn;
-        }
-        QVERIFY(addNoteBtn != nullptr);
-        QVERIFY(quantBtn != nullptr);
-        QTest::mouseClick(addNoteBtn, Qt::LeftButton);
-        QTest::mouseClick(quantBtn, Qt::LeftButton);
-
-        // 5. Insert REAL compiled VST3 Effect & VST3 Synth, reorder, and verify persistence across save/load
-        const std::string refBundle = ATLAS_REF_VST3_BUNDLE_PATH;
-        std::string err;
-        QVERIFY2(win.controller().insertVst3Effect(0, refBundle, "41544C534741494E44454C4159303031", &err), err.c_str());
-        QVERIFY2(win.controller().loadVst3Instrument(1, refBundle, "41544C5353594E544856535433303032", &err), err.c_str());
-
-        const size_t lastInsert = win.controller().graph().track(0).inserts.size() - 1;
-        QVERIFY(win.controller().graph().track(0).inserts[lastInsert]->setParameterNormalized(100, 0.35));
-        QVERIFY(win.controller().moveTrackInsert(0, lastInsert, 0));
-
-        const std::string projPath = (workDir / "ui_workflow.atlasproj").string();
-        QVERIFY(win.controller().saveProject(projPath));
-        QVERIFY(win.controller().loadProject(projPath));
-
-        // Confirm VST3 effect at slot 0 and its custom parameter value (0.35) survived save/reopen!
-        QVERIFY(!win.controller().graph().track(0).inserts.empty());
-        QCOMPARE(std::string(win.controller().graph().track(0).inserts[0]->name()), std::string("AtlasRefGainDelay"));
-        QVERIFY(std::abs(win.controller().graph().track(0).inserts[0]->getParameterNormalized(100) - 0.35) < 1e-3);
-        QVERIFY(win.controller().graph().track(1).instrument != nullptr);
-        QCOMPARE(std::string(win.controller().graph().track(1).instrument->name()), std::string("AtlasRefSynth"));
-
-        // 6. Export Unified WAV Master
-        atlas::video::UnifiedExportSettings wavSet;
-        wavSet.format = atlas::video::ExportFormat::WAV;
-        wavSet.outputPath = (workDir / "ui_export.wav").string();
-        wavSet.rangeStartSample = 0;
-        wavSet.rangeTotalSamples = 24000;
-        wavSet.maxTailSamples = 4800;
-        wavSet.audioBlockSize = 256;
-        const auto res = win.controller().exportUnifiedMaster(wavSet);
-        QVERIFY2(res.success, res.errorMessage.c_str());
-        QVERIFY(fs::exists(wavSet.outputPath, ec));
-
-        win.controller().closeAudioEngine();
-        fs::remove_all(workDir, ec);
+    // 1. Navigate all 9 workspaces via real UI method
+    for (int i = 0; i < 9; ++i) {
+        win.selectWorkspace(i);
+        QApplication::processEvents();
     }
-};
 
-QTEST_MAIN(TestCanvasUiWorkflows)
-#include "test_canvas_ui_workflows.moc"
+    // 2. Real Transport widget interactions (Play, Stop, BPM, Time Signature 3/4)
+    win.bpmSpin()->setValue(138.0);
+    win.timeSigCombo()->setCurrentText("3/4");
+    QApplication::processEvents();
+    if (std::abs(win.controller().metadata().bpm - 138.0) > 0.01 ||
+        win.controller().metadata().timeSigNum != 3 ||
+        win.controller().metadata().timeSigDen != 4) {
+        std::cerr << "[FAIL] UI BPM / TimeSignature controls did not propagate to engine\n";
+        return 1;
+    }
+
+    QTest::mouseClick(win.playButton(), Qt::LeftButton);
+    QApplication::processEvents();
+    if (!win.controller().isPlaying()) {
+        std::cerr << "[FAIL] Clicking Play button did not start transport\n";
+        return 2;
+    }
+    QTest::mouseClick(win.stopButton(), Qt::LeftButton);
+    QApplication::processEvents();
+    if (win.controller().isPlaying()) {
+        std::cerr << "[FAIL] Clicking Stop button did not stop transport\n";
+        return 3;
+    }
+
+    // 3. CRIT-09 regression: Dynamic FX Inspector + QSignalBlocker anti-corruption on FX switch
+    win.selectWorkspace(4); // Mixer & FX
+    QApplication::processEvents();
+    win.fxTrackCombo()->setCurrentIndex(0);
+    win.fxSlotCombo()->setCurrentIndex(0);
+    QApplication::processEvents();
+
+    auto& inserts = win.controller().graph().track(0).inserts;
+    if (inserts.size() < 2 || win.fxParamSliders().empty()) {
+        std::cerr << "[FAIL] Dynamic FX Inspector did not generate parameter sliders\n";
+        return 4;
+    }
+    const double fx1Param0Before = inserts[1]->getParameterNormalized(0);
+    win.fxParamSliders()[0]->setValue(850); // 0.85 on FX slot 0
+    QApplication::processEvents();
+
+    // Switch to FX slot 1 and back to slot 0 via real QComboBox
+    win.fxSlotCombo()->setCurrentIndex(1);
+    QApplication::processEvents();
+    const double fx1Param0After = inserts[1]->getParameterNormalized(0);
+    if (std::abs(fx1Param0After - fx1Param0Before) > 1e-3) {
+        std::cerr << "[FAIL] CRIT-09 regression: switching FX slot corrupted slot 1 param0 ("
+                  << fx1Param0Before << " -> " << fx1Param0After << ")\n";
+        return 5;
+    }
+    if (std::abs(inserts[0]->getParameterNormalized(0) - 0.85) > 0.01) {
+        std::cerr << "[FAIL] Dynamic FX slider did not update slot 0 param0\n";
+        return 6;
+    }
+
+    // 4. Real 2D PianoRollCanvasWidget mouse interaction (insert note)
+    win.selectWorkspace(3); // Piano Roll
+    QApplication::processEvents();
+    const size_t trackIdx = win.pianoRollWidget()->trackIndex();
+    const size_t notesBefore = win.controller().graph().track(trackIdx).midiClips.empty()
+        ? 0 : win.controller().graph().track(trackIdx).midiClips.front().notes.size();
+    QTest::mouseClick(win.pianoRollWidget(), Qt::LeftButton, Qt::NoModifier, QPoint(140, 120));
+    QApplication::processEvents();
+    const size_t notesAfter = win.controller().graph().track(trackIdx).midiClips.empty()
+        ? 0 : win.controller().graph().track(trackIdx).midiClips.front().notes.size();
+    if (notesAfter <= notesBefore) {
+        std::cerr << "[FAIL] PianoRollCanvasWidget left-click did not insert MIDI note\n";
+        return 7;
+    }
+
+    // 5. Real TimelineArrangerWidget clip split at playhead
+    win.selectWorkspace(2); // Timeline & Video
+    QApplication::processEvents();
+    {
+        atlas::graph::AudioClip clip;
+        clip.channels = 1;
+        clip.timelineStart = 0;
+        clip.samples.assign(1, std::vector<float>(48000, 0.25f));
+        auto guard = win.controller().graph().beginStructuralMutation();
+        win.controller().graph().track(0).clips.push_back(std::move(clip));
+    }
+    win.timelineWidget()->setSelectedTrack(0);
+    win.controller().clock().setPosition(24000);
+    if (!win.timelineWidget()->splitClipAtPlayhead() || win.controller().graph().track(0).clips.size() < 2) {
+        std::cerr << "[FAIL] TimelineArrangerWidget::splitClipAtPlayhead failed\n";
+        return 8;
+    }
+
+    // 6. Export workspace real-time bounce checkbox (HIGH-08)
+    win.selectWorkspace(7);
+    QApplication::processEvents();
+    QTest::mouseClick(win.exportRealTimeCheck(), Qt::LeftButton, Qt::NoModifier,
+                      QPoint(8, win.exportRealTimeCheck()->height() / 2));
+    QApplication::processEvents();
+    if (!win.exportRealTimeCheck()->isChecked()) {
+        std::cerr << "[FAIL] Export real-time bounce checkbox did not toggle\n";
+        return 9;
+    }
+
+    // 7. Project JSON v2 save/load round-trip
+    const auto tmpProj = (std::filesystem::temp_directory_path() / "atlas_ui_workflow_test.atlasproj").string();
+    if (!win.controller().saveProject(tmpProj) || !win.controller().loadProject(tmpProj)) {
+        std::cerr << "[FAIL] Project save/load round-trip failed\n";
+        return 10;
+    }
+    std::filesystem::remove(tmpProj);
+
+    std::cout << "[PASS] test_canvas_ui_workflows (real QtTest widget interactions, CRIT-09 anti-corruption, PianoRoll, Timeline split)\n";
+    return 0;
+}

@@ -264,6 +264,10 @@ if (Qt6_FOUND)
     add_library(atlas_desktop_ui STATIC
         apps/atlas-desktop/src/AtlasMainWindow.cpp
         apps/atlas-desktop/src/AtlasMainWindow.hpp
+        apps/atlas-desktop/src/TimelineArrangerWidget.cpp
+        apps/atlas-desktop/src/TimelineArrangerWidget.hpp
+        apps/atlas-desktop/src/PianoRollCanvasWidget.cpp
+        apps/atlas-desktop/src/PianoRollCanvasWidget.hpp
     )
     set_target_properties(atlas_desktop_ui PROPERTIES AUTOMOC ON)
     target_include_directories(atlas_desktop_ui PUBLIC apps/atlas-desktop/src)

@@ -58,6 +58,7 @@ add_library(atlas_core STATIC
     engine/core/src/disk_recorder.cpp
     engine/core/src/multitrack_recorder.cpp
     engine/core/src/resource_monitor.cpp
+    engine/core/src/process_runner.cpp
 )
 target_include_directories(atlas_core PUBLIC
     engine/core/include

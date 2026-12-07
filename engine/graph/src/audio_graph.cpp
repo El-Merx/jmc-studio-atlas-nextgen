@@ -310,21 +310,29 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
         float* sR = t.scratchBuffer.channelData(1);
 
         if (!hasVolAuto && !hasPanAuto) {
-            const float clampedPan = std::clamp(t.pan, -1.0f, 1.0f);
+            const float clampedPan = std::clamp(t.pan.load(), -1.0f, 1.0f);
             const float angle = (clampedPan + 1.0f) * kPiOver4;
             const float gL = t.gainLinear * std::cos(angle) * kSqrt2;
             const float gR = t.gainLinear * std::sin(angle) * kSqrt2;
+            // 1-block linear ramp avoids zipper noise when UI changes gain/pan (audit MED-02).
+            const float startL = (t.lastGL_ < 0.0f) ? gL : t.lastGL_;
+            const float startR = (t.lastGR_ < 0.0f) ? gR : t.lastGR_;
+            const float stepL = (gL - startL) / static_cast<float>(numFrames);
+            const float stepR = (gR - startR) / static_cast<float>(numFrames);
             for (BufferSize i = 0; i < numFrames; ++i) {
-                sL[i] *= gL;
-                sR[i] *= gR;
+                sL[i] *= startL + stepL * static_cast<float>(i + 1);
+                sR[i] *= startR + stepR * static_cast<float>(i + 1);
                 mL[i] += sL[i];
                 mR[i] += sR[i];
             }
+            t.lastGL_ = gL;
+            t.lastGR_ = gR;
         } else {
+            t.lastGL_ = t.lastGR_ = -1.0f;
             for (BufferSize i = 0; i < numFrames; ++i) {
                 const SamplePos sampleT = timelinePos + static_cast<SamplePos>(i);
-                const float g = hasVolAuto ? t.volumeAutomation.evaluateAt(sampleT, t.gainLinear) : t.gainLinear;
-                const float p = std::clamp(hasPanAuto ? t.panAutomation.evaluateAt(sampleT, t.pan) : t.pan, -1.0f, 1.0f);
+                const float g = hasVolAuto ? t.volumeAutomation.evaluateAt(sampleT, t.gainLinear.load()) : t.gainLinear.load();
+                const float p = std::clamp(hasPanAuto ? t.panAutomation.evaluateAt(sampleT, t.pan.load()) : t.pan.load(), -1.0f, 1.0f);
                 const float angle = (p + 1.0f) * kPiOver4;
                 sL[i] *= g * std::cos(angle) * kSqrt2;
                 sR[i] *= g * std::sin(angle) * kSqrt2;
@@ -349,7 +357,7 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
             }
         }
         if (b.mute) continue;
-        const float clampedPan = std::clamp(b.pan, -1.0f, 1.0f);
+        const float clampedPan = std::clamp(b.pan.load(), -1.0f, 1.0f);
         const float angle = (clampedPan + 1.0f) * kPiOver4;
         const float gL = b.gainLinear * std::cos(angle) * kSqrt2;
         const float gR = b.gainLinear * std::sin(angle) * kSqrt2;

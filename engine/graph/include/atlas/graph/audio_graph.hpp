@@ -42,6 +42,19 @@ struct AudioClip {
     }
 };
 
+/// Copyable relaxed-atomic scalar so UI/control threads can write mixer controls while the RT
+/// callback reads them without a data race (audit MED-02). Copy happens only in non-RT structural edits.
+template <typename T>
+struct RtParam {
+    std::atomic<T> v;
+    RtParam(T x = T{}) noexcept : v(x) {}
+    RtParam(const RtParam& o) noexcept : v(o.v.load(std::memory_order_relaxed)) {}
+    RtParam& operator=(const RtParam& o) noexcept { v.store(o.v.load(std::memory_order_relaxed), std::memory_order_relaxed); return *this; }
+    RtParam& operator=(T x) noexcept { v.store(x, std::memory_order_relaxed); return *this; }
+    operator T() const noexcept { return v.load(std::memory_order_relaxed); }
+    [[nodiscard]] T load() const noexcept { return v.load(std::memory_order_relaxed); }
+};
+
 struct SendRoute {
     size_t targetBusIndex{0};
     float sendGainLinear{0.5f};
@@ -50,10 +63,11 @@ struct SendRoute {
 
 struct BusNode {
     std::string name;
-    bool mute{false};
-    bool solo{false};
-    float gainLinear{1.0f};
-    float pan{0.0f};
+    RtParam<bool> mute{false};
+    RtParam<bool> solo{false};
+    RtParam<float> gainLinear{1.0f};
+    RtParam<float> pan{0.0f};
+    float lastGL_{-1.0f}, lastGR_{-1.0f}; // RT-only smoothing state
     std::vector<std::shared_ptr<dsp::IAudioProcessor>> inserts;
 
     dsp::AudioBuffer scratchBuffer;
@@ -62,18 +76,19 @@ struct BusNode {
 
 struct TrackNode {
     std::string name;
-    bool mute{false};
-    bool solo{false};
-    bool recordArmed{false};
+    RtParam<bool> mute{false};
+    RtParam<bool> solo{false};
+    RtParam<bool> recordArmed{false};
     /// Disabling inputMonitoring only disables live hardware pass-through;
     /// it NEVER silences or modifies recorded clips or their insert chain.
-    bool inputMonitoring{false};
+    RtParam<bool> inputMonitoring{false};
     /// Section 6: Backing/accompaniment tracks do not occupy audiovisual canvas slots.
     bool isBackingTrack{false};
     ChannelCount inputChannelOffset{0};
     uint16_t recordChannels{1}; // 1 = mono, 2 = stereo
-    float gainLinear{1.0f};
-    float pan{0.0f};
+    RtParam<float> gainLinear{1.0f};
+    RtParam<float> pan{0.0f};
+    float lastGL_{-1.0f}, lastGR_{-1.0f}; // RT-only smoothing state
 
     AutomationLane volumeAutomation;
     AutomationLane panAutomation;

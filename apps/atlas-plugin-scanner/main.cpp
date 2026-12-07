@@ -18,6 +18,18 @@
 #include <string>
 
 namespace {
+// Escapes TAB/newline/backslash so fields (e.g. subCategories "Fx|Mastering") never collide with the delimiter.
+std::string esc(const std::string& in) {
+    std::string o;
+    for (char c : in) {
+        if (c == '\\') o += "\\\\";
+        else if (c == '\t') o += "\\t";
+        else if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else o += c;
+    }
+    return o;
+}
 std::string tuidToHex(const Steinberg::TUID& uid) {
     char buf[33]{};
     for (int i = 0; i < 16; ++i) {
@@ -92,8 +104,8 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::cout << "PLUGIN|" << tuidToHex(ci.cid) << "|" << ci.name << "|"
-                  << vendor << "|" << ci.category << "|" << subCat << "\n";
+        std::cout << "PLUGIN\t" << tuidToHex(ci.cid) << "\t" << esc(ci.name) << "\t"
+                  << esc(vendor) << "\t" << esc(ci.category) << "\t" << esc(subCat) << "\n";
         ++emitted;
     }
 

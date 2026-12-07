@@ -1,5 +1,7 @@
 #include "atlas/vst3/plugin_registry.hpp"
 
+#include "atlas/core/process_runner.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -12,6 +14,7 @@ namespace fs = std::filesystem;
 namespace atlas::vst3 {
 
 namespace {
+constexpr unsigned kScanTimeoutMs = 8000;
 
 std::string toLower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
@@ -20,12 +23,25 @@ std::string toLower(std::string s) {
     return s;
 }
 
-std::vector<std::string> splitPipe(const std::string& line) {
+std::string unesc(const std::string& in) {
+    std::string o;
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '\\' && i + 1 < in.size()) {
+            const char n = in[++i];
+            o += (n == 't') ? '\t' : (n == 'n') ? '\n' : (n == 'r') ? '\r' : n;
+        } else o += in[i];
+    }
+    return o;
+}
+
+std::vector<std::string> splitTab(const std::string& line) {
     std::vector<std::string> parts;
-    std::stringstream ss(line);
-    std::string item;
-    while (std::getline(ss, item, '|')) {
-        parts.push_back(item);
+    size_t start = 0;
+    for (;;) {
+        const size_t p = line.find('\t', start);
+        if (p == std::string::npos) { parts.push_back(unesc(line.substr(start))); break; }
+        parts.push_back(unesc(line.substr(start, p - start)));
+        start = p + 1;
     }
     return parts;
 }
@@ -55,10 +71,13 @@ std::vector<std::string> PluginRegistry::discoverBundles(const std::vector<std::
     for (const auto& dir : directories) {
         std::error_code ec;
         if (!fs::exists(dir, ec)) continue;
-        for (const auto& entry : fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
-            if (ec) break;
-            if (entry.path().extension() == ".vst3") {
-                bundles.push_back(entry.path().string());
+        fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+        const fs::recursive_directory_iterator end;
+        for (; !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() == ".vst3") {
+                bundles.push_back(it->path().string());
+                // Do not descend into the bundle: its inner binary is not a separate plugin.
+                if (it->is_directory(ec)) it.disable_recursion_pending();
             }
         }
     }
@@ -73,29 +92,20 @@ bool PluginRegistry::scanBundleOutOfProcess(const std::string& bundlePath,
         return false;
     }
 
-    const fs::path tmpOut = fs::temp_directory_path() / "atlas_vst3_scan_out.txt";
-    std::error_code ec;
-    fs::remove(tmpOut, ec);
-
-    std::string cmd = "\"" + scannerExecutable + "\" \"" + bundlePath + "\" > \"" + tmpOut.string() + "\" 2>&1";
-#ifdef _WIN32
-    cmd = "\"" + cmd + "\"";
-#endif
-    const int exitCode = std::system(cmd.c_str());
-
-    if (exitCode != 0) {
-        quarantineBundle(bundlePath, "Out-of-process scanner exited with code " + std::to_string(exitCode));
-        fs::remove(tmpOut, ec);
+    const auto run = core::runProcess(scannerExecutable, {bundlePath}, kScanTimeoutMs);
+    if (run.timedOut || run.exitCode != 0) {
+        quarantineBundle(bundlePath, run.timedOut ? "Out-of-process scanner timed out"
+                                                  : "Out-of-process scanner exited with code " + std::to_string(run.exitCode));
         return false;
     }
 
-    std::ifstream in(tmpOut);
+    std::istringstream in(run.output);
     std::string line;
     size_t found = 0;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.rfind("PLUGIN|", 0) == 0) {
-            const auto cols = splitPipe(line);
+        if (line.rfind("PLUGIN\t", 0) == 0) {
+            const auto cols = splitTab(line);
             if (cols.size() >= 6) {
                 PluginDescriptor d;
                 d.uidHex = cols[1];
@@ -111,8 +121,6 @@ bool PluginRegistry::scanBundleOutOfProcess(const std::string& bundlePath,
             }
         }
     }
-    in.close();
-    fs::remove(tmpOut, ec);
 
     if (found == 0) {
         quarantineBundle(bundlePath, "No valid VST3 Audio Module Class found in bundle");

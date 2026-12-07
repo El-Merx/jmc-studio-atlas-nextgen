@@ -1,4 +1,5 @@
 #pragma once
+#include "atlas/core/platform_paths.hpp"
 
 #include "atlas/audio/asio_backend.hpp"
 #include "atlas/audio/loopback_sim_backend.hpp"
@@ -71,6 +72,7 @@ public:
 
     // Transport & Non-Destructive Multitrack Recording (auto-imports recorded takes into timeline)
     void setRecordingDirectory(std::string dir);
+    [[nodiscard]] const std::string& lastError() const noexcept { return lastError_; }
     [[nodiscard]] const std::string& recordingDirectory() const noexcept { return recordingDir_; }
     void play();
     void stop();
@@ -139,7 +141,8 @@ private:
     std::array<std::unique_ptr<video::LiveCameraCapture>, video::VideoCompositor::kMaxSimultaneousTakes> liveCameras_;
     std::array<video::VideoFrameRGBA, video::VideoCompositor::kMaxSimultaneousTakes> decodedSlotFrames_;
 
-    std::string recordingDir_{"."};
+    std::string recordingDir_{atlas::core::paths::recordingsDir().string()};
+    std::string lastError_;
     uint32_t takeCounter_{0};
     ChannelCount activeInputChannels_{0};
     ChannelCount activeOutputChannels_{0};

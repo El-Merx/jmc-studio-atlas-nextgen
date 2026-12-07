@@ -1,3 +1,4 @@
+#include "atlas/core/platform_paths.hpp"
 #include "AtlasMainWindow.hpp"
 #include "CanvasTheme.hpp"
 
@@ -162,7 +163,7 @@ QWidget* AtlasMainWindow::buildTopTransportBar() {
         if (checked) {
             if (!controller_.startRecording(1)) {
                 recBtn_->setChecked(false);
-                QMessageBox::warning(this, "Grabación", "Arma al menos una pista en el Mezclador antes de grabar.");
+                QMessageBox::warning(this, "Grabación", QString::fromStdString(controller_.lastError().empty() ? std::string("No se pudo iniciar la grabación.") : controller_.lastError()));
             }
         } else {
             controller_.stopRecording();
@@ -777,7 +778,7 @@ QWidget* AtlasMainWindow::buildExportWorkspace() {
     exportDurationSpin_->setRange(1, 3600);
     exportDurationSpin_->setValue(5);
     exportDurationSpin_->setSuffix(" s");
-    exportPathEdit_ = new QLineEdit("atlas_master_export.wav", box);
+    exportPathEdit_ = new QLineEdit(QString::fromStdString((atlas::core::paths::exportsDir() / "atlas_master_export.wav").string()), box);
     auto* exportBtn = new QPushButton("Exportar Máster Unificado", box);
     exportStatusLabel_ = new QLabel("Listo. La exportación usa exactamente el mismo grafo de audio que la reproducción.", box);
 
@@ -792,7 +793,7 @@ QWidget* AtlasMainWindow::buildExportWorkspace() {
     lay->addStretch();
 
     connect(exportFormatCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
-        exportPathEdit_->setText(idx == 0 ? "atlas_master_export.wav" : "atlas_master_export.mp4");
+        exportPathEdit_->setText(QString::fromStdString((atlas::core::paths::exportsDir() / (idx == 0 ? "atlas_master_export.wav" : "atlas_master_export.mp4")).string()));
     });
     connect(exportBtn, &QPushButton::clicked, this, [this]() {
         video::UnifiedExportSettings s;

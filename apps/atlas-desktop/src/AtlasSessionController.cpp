@@ -275,7 +275,12 @@ void AtlasSessionController::stop() {
 
 bool AtlasSessionController::startRecording(uint32_t countInBars) {
     std::error_code ec;
+    lastError_.clear();
     fs::create_directories(recordingDir_, ec);
+    if (ec || !fs::is_directory(recordingDir_)) {
+        lastError_ = "No se puede crear la carpeta de grabación: " + recordingDir_;
+        return false;
+    }
     ++takeCounter_;
 
     std::vector<core::ArmedTrackSpec> armed;
@@ -291,7 +296,7 @@ bool AtlasSessionController::startRecording(uint32_t countInBars) {
             armed.push_back(spec);
         }
     }
-    if (armed.empty()) return false;
+    if (armed.empty()) { lastError_ = "Arma al menos una pista en el Mezclador antes de grabar."; return false; }
 
     const auto lat = currentLatency();
     if (!recorder_.start(armed, static_cast<uint32_t>(meta_.sampleRate),

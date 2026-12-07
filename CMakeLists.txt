@@ -59,7 +59,10 @@ add_library(atlas_core STATIC
     engine/core/src/multitrack_recorder.cpp
     engine/core/src/resource_monitor.cpp
     engine/core/src/process_runner.cpp
+    engine/core/src/audio_file_import.cpp
 )
+set_source_files_properties(engine/core/src/audio_file_import.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${MSVC}>,/W0,-w>")
+target_include_directories(atlas_core SYSTEM PRIVATE third_party/dr_libs)
 target_include_directories(atlas_core PUBLIC
     engine/core/include
     engine/dsp/include
@@ -288,6 +291,10 @@ if (ATLAS_BUILD_TESTS)
         test_session_controller_multichannel_record_overdub
         test_unified_mp4_end_to_end
         test_mono_isolation_and_offline_block_restore
+        test_bus_pdc_parallel_alignment
+        test_count_in_monitoring_exact_transition
+        test_limiter_true_lookahead
+        test_audio_import_formats
     )
 
     foreach(t ${ATLAS_TEST_TARGETS})

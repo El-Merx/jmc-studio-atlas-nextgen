@@ -121,6 +121,7 @@ public:
     project::ProjectMetadata& metadata() noexcept { return meta_; }
 
     [[nodiscard]] LatencyBreakdown currentLatency() const noexcept;
+    [[nodiscard]] audio::IAudioBackend* audioBackend() noexcept { return backend_.get(); }
     [[nodiscard]] bool isAudioOpen() const noexcept { return backend_ != nullptr; }
     [[nodiscard]] bool isPlaying() const noexcept { return clock_.isRunning(); }
     [[nodiscard]] bool isRecording() const noexcept { return recorder_.isRecording(); }
@@ -145,6 +146,8 @@ private:
     std::string lastError_;
     uint32_t takeCounter_{0};
     ChannelCount activeInputChannels_{0};
+    dsp::AudioBuffer rtInScratch_;   // count-in transition split (preallocated, RT-safe)
+    dsp::AudioBuffer rtOutScratch_;
     ChannelCount activeOutputChannels_{0};
 
     std::unique_ptr<audio::IAudioBackend> backend_;

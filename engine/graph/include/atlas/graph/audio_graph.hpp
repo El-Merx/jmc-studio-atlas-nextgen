@@ -34,6 +34,9 @@ struct AudioClip {
     SamplePos timelineStart{0};
     ChannelCount channels{2};
     std::string sourceFilePath;
+    /// Frames trimmed from the start of the source file (e.g. overdub latency compensation). Persisted so
+    /// reload reproduces the exact same alignment (CRIT-03).
+    SamplePos sourceOffsetFrames{0};
     /// Planar audio data: samples[channel][frame]
     std::vector<std::vector<float>> samples;
 
@@ -72,6 +75,8 @@ struct BusNode {
 
     dsp::AudioBuffer scratchBuffer;
     uint32_t reportedInsertLatency{0};
+    dsp::DelayLine pdcDelayLine;   // aligns this bus with the highest-latency bus (HIGH-04)
+    uint32_t appliedPdcDelay{0};
 };
 
 struct TrackNode {
@@ -140,6 +145,9 @@ public:
         masterGain_.store(1.0f, std::memory_order_release);
         totalLatencySamples_ = 0;
     }
+
+    /// When true (count-in), recorded clips and MIDI sequences are silent; live input monitoring stays active.
+    void setMonitorOnly(bool on) noexcept { monitorOnly_.store(on, std::memory_order_release); }
 
     size_t addTrack(std::string name);
     TrackNode& track(size_t index) { return tracks_.at(index); }
@@ -221,6 +229,9 @@ private:
     BufferSize maxBlockSize_{256};
     uint32_t maxPdcSamples_{kDefaultMaxPdcSamples};
     uint32_t totalLatencySamples_{0};
+    dsp::AudioBuffer directMix_;      // Track->Master direct path, delayed to match the slowest bus
+    dsp::DelayLine directDelay_;
+    uint32_t directPdcDelay_{0};
 
     std::vector<TrackNode> tracks_;
     std::vector<BusNode> buses_;
@@ -232,6 +243,7 @@ private:
     std::atomic<uint32_t> lowLatencyThreshold_{144}; // 3.0 ms @ 48 kHz
     std::atomic<uint32_t> mutationDepth_{0};
     std::atomic<bool> rtInProcessBlock_{false};
+    std::atomic<bool> monitorOnly_{false};
 };
 
 } // namespace atlas::graph

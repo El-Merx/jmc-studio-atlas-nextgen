@@ -13,7 +13,7 @@ bool readLE(std::ifstream& in, T& out) {
 }
 } // namespace
 
-bool readWavFloat(const std::string& path, WavFileData& outData) {
+static bool readWavFloatNative(const std::string& path, WavFileData& outData) {
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) {
         return false;
@@ -84,6 +84,12 @@ bool readWavFloat(const std::string& path, WavFileData& outData) {
     return true;
 }
 
+bool readWavFloat(const std::string& path, WavFileData& outData) {
+    // Fast path: IEEE-float WAV written by ATLAS. Anything else (PCM16/24/32, extensible) -> dr_wav.
+    if (readWavFloatNative(path, outData)) return true;
+    return readAudioFile(path, outData, 0);
+}
+
 bool loadRecordedTakeAsClip(const std::string& wavPath,
                             SamplePos timelineStartPos,
                             uint32_t latencyCompSamples,
@@ -99,6 +105,8 @@ bool loadRecordedTakeAsClip(const std::string& wavPath,
 
     outClip.timelineStart = timelineStartPos;
     outClip.channels = data.channels;
+    outClip.sourceFilePath = wavPath;
+    outClip.sourceOffsetFrames = static_cast<SamplePos>(trim);
     outClip.samples.assign(data.channels, std::vector<float>(keptFrames, 0.0f));
     for (uint16_t c = 0; c < data.channels; ++c) {
         if (keptFrames > 0) {

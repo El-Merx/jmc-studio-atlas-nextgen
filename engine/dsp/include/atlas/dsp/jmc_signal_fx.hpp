@@ -256,6 +256,8 @@ private:
     std::atomic<float> releaseMs_{60.0f};
     DelayLine lookaheadDelay_;
     float gainSmooth_{1.0f};
+    std::vector<float> capRing_;
+    uint64_t absPos_{0};
 };
 
 /// Factory creating the complete default JMC SIGNAL FX channel strip (all 7 effects,

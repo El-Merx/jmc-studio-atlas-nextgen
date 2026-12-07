@@ -1,3 +1,4 @@
+#include <cstring>
 #include "AtlasSessionController.hpp"
 
 #include "atlas/core/wav_reader.hpp"
@@ -81,6 +82,30 @@ bool AtlasSessionController::openAudioEngine(const std::string& backendKey,
         if (clock_.isRunning()) {
             const SamplePos pos = clock_.position();
             if (metronome_.isInCountIn()) {
+                // HIGH-03: live monitoring stays active during count-in; at the exact sample where the
+                // count-in ends the remainder of this block is processed/recorded as timeline audio.
+                const BufferSize consumed = static_cast<BufferSize>(
+                    std::min<SamplePos>(metronome_.countInRemainingSamples(), static_cast<SamplePos>(n)));
+                graph_.setMonitorOnly(true);
+                if (consumed > 0) graph_.processBlock(pos, &in, out, consumed, &telemetry_, nullptr);
+                graph_.setMonitorOnly(false);
+                const BufferSize tail = n - consumed;
+                if (tail > 0 && rtInScratch_.maxFrames() >= tail) {
+                    for (ChannelCount c = 0; c < in.channels() && c < rtInScratch_.channels(); ++c) {
+                        std::memcpy(rtInScratch_.channelData(c), in.channelData(c) + consumed, tail * sizeof(float));
+                    }
+                    if (recorder_.isRecording()) {
+                        const size_t dropped = recorder_.pushInputsRT(rtInScratch_, tail);
+                        if (dropped > 0) telemetry_.diskDropSampleCount.fetch_add(dropped, std::memory_order_relaxed);
+                    }
+                    graph_.processBlock(pos, &rtInScratch_, rtOutScratch_, tail, &telemetry_, nullptr);
+                    for (ChannelCount c = 0; c < 2 && c < out.channels(); ++c) {
+                        float* d = out.channelData(c) + consumed;
+                        const float* s = rtOutScratch_.channelData(c);
+                        for (BufferSize i = 0; i < tail; ++i) d[i] += s[i];
+                    }
+                    clock_.advance(tail);
+                }
                 metronome_.processRT(pos, out, n);
             } else {
                 if (recorder_.isRecording()) {
@@ -117,6 +142,8 @@ bool AtlasSessionController::openAudioEngine(const std::string& backendKey,
     activeOutputChannels_ = resolvedOut;
     activeBudgetUs_.store(static_cast<uint64_t>((1e6 * actualBuf) / actualSr), std::memory_order_release);
 
+    rtInScratch_.allocate(resolvedIn, actualBuf);
+    rtOutScratch_.allocate(2, actualBuf);
     {
         auto guard = graph_.beginStructuralMutation();
         clock_.configure(actualSr, meta_.bpm, meta_.timeSigNum, meta_.timeSigDen);

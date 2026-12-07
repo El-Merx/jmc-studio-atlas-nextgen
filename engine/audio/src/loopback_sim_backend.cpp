@@ -96,9 +96,18 @@ void LoopbackSimBackend::pumpOneBlockDeterministic() {
     }
 
     outputBuf_.clear(config_.bufferSize);
+    if (rampInput_.load(std::memory_order_acquire)) {
+        inputBuf_.clear(config_.bufferSize);
+        const uint64_t base = rampCounter_.load(std::memory_order_relaxed);
+        float* ch0 = inputBuf_.channelData(0);
+        for (BufferSize i = 0; i < config_.bufferSize; ++i) ch0[i] = static_cast<float>(base + i);
+        rampCounter_.store(base + config_.bufferSize, std::memory_order_release);
+    }
     callback_(inputBuf_, outputBuf_, config_.bufferSize);
 
-    if (hardwareLoopbackCable_) {
+    if (rampInput_.load(std::memory_order_acquire)) {
+        // keep ramp input; no loopback cable
+    } else if (hardwareLoopbackCable_) {
         const ChannelCount ch = std::min(inputBuf_.channels(), outputBuf_.channels());
         for (ChannelCount c = 0; c < ch; ++c) {
             std::copy_n(outputBuf_.channelData(c), config_.bufferSize, inputBuf_.channelData(c));

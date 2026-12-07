@@ -111,8 +111,11 @@ void AudioGraph::prepare(SampleRate sampleRate, BufferSize maxBlockSize, uint32_
         }
     }
 
+    directMix_.allocate(2, maxBlockSize);
+    directDelay_.prepare(2, maxPdcSamples_);
     for (auto& b : buses_) {
         b.scratchBuffer.allocate(2, maxBlockSize);
+        b.pdcDelayLine.prepare(2, maxPdcSamples_);
         for (auto& proc : b.inserts) {
             if (proc) proc->prepare(sampleRate_, maxBlockSize_, 2);
         }
@@ -149,6 +152,25 @@ void AudioGraph::recalculatePdc() noexcept {
         t.pdcDelayLine.setDelaySamples(comp);
     }
 
+    // HIGH-04: bus insert latency. Highest-latency bus defines the reference; faster buses and the
+    // direct Track->Master path are delayed to match so parallel (e.g. compression) paths stay phase-aligned.
+    uint32_t maxBusLat = 0;
+    for (auto& b : buses_) {
+        uint32_t bl = 0;
+        for (const auto& proc : b.inserts) {
+            if (proc && !proc->isBypassed() && !isTemporarilyBypassedForTracking(*proc)) bl += proc->getLatencySamples();
+        }
+        b.reportedInsertLatency = bl;
+        maxBusLat = std::max(maxBusLat, bl);
+    }
+    for (auto& b : buses_) {
+        b.appliedPdcDelay = maxBusLat - b.reportedInsertLatency;
+        b.pdcDelayLine.setDelaySamples(b.appliedPdcDelay);
+    }
+    directPdcDelay_ = maxBusLat;
+    directDelay_.setDelaySamples(maxBusLat);
+    maxTrackLatency += maxBusLat;
+
     uint32_t masterLat = 0;
     for (const auto& proc : masterInserts_) {
         if (proc && !proc->isBypassed() && !isTemporarilyBypassedForTracking(*proc)) {
@@ -168,7 +190,9 @@ void AudioGraph::reset() noexcept {
             if (proc) proc->reset();
         }
     }
+    directDelay_.reset();
     for (auto& b : buses_) {
+        b.pdcDelayLine.reset();
         for (auto& proc : b.inserts) {
             if (proc) proc->reset();
         }
@@ -204,6 +228,7 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
                                       core::RtTelemetry* telemetry,
                                       const midi::MidiBuffer* liveMidiInput) noexcept {
     masterOut.clear(numFrames);
+    directMix_.clear(numFrames);
     for (auto& b : buses_) {
         b.scratchBuffer.clear(numFrames);
     }
@@ -224,7 +249,9 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
         t.scratchBuffer.clear(numFrames);
 
         // 1) Mix non-destructive recorded audio clips at timelinePos
+        const bool monitorOnly = monitorOnly_.load(std::memory_order_acquire);
         for (const auto& clip : t.clips) {
+            if (monitorOnly) break;
             const SamplePos clipLen = clip.lengthFrames();
             if (clipLen <= 0 || clip.samples.empty()) continue;
             const SamplePos clipEnd = clip.timelineStart + clipLen;
@@ -267,6 +294,7 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
         if (t.instrument && !t.instrument->isBypassed()) {
             t.scratchMidi.clear();
             for (const auto& mclip : t.midiClips) {
+                if (monitorOnly) break;
                 mclip.collectEventsForBlockRT(timelinePos, numFrames, sampleRate_, currentBpm, t.scratchMidi);
             }
             if ((t.recordArmed || t.inputMonitoring) && liveMidiInput != nullptr) {
@@ -304,8 +332,8 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
         // 8) Sample-accurate automated gain + pan -> Master & Post-fader sends
         const bool hasVolAuto = !t.volumeAutomation.empty();
         const bool hasPanAuto = !t.panAutomation.empty();
-        float* mL = masterOut.channelData(0);
-        float* mR = masterOut.channelData(1);
+        float* mL = directMix_.channelData(0);
+        float* mR = directMix_.channelData(1);
         float* sL = t.scratchBuffer.channelData(0);
         float* sR = t.scratchBuffer.channelData(1);
 
@@ -356,6 +384,7 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
                 proc->process(b.scratchBuffer, numFrames);
             }
         }
+        b.pdcDelayLine.process(b.scratchBuffer, numFrames);
         if (b.mute) continue;
         const float clampedPan = std::clamp(b.pan.load(), -1.0f, 1.0f);
         const float angle = (clampedPan + 1.0f) * kPiOver4;
@@ -370,6 +399,9 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
             mR[i] += bR[i] * gR;
         }
     }
+
+    directDelay_.process(directMix_, numFrames);
+    masterOut.addFrom(directMix_, numFrames, 1.0f);
 
     // 11) Master insert chain
     for (auto& proc : masterInserts_) {

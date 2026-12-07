@@ -624,8 +624,9 @@ void ReverbProcessor::process(AudioBuffer& buffer, BufferSize numFrames) noexcep
 LimiterProcessor::LimiterProcessor(uint32_t lookaheadSamples)
     : lookaheadSamples_(lookaheadSamples) {}
 
-void LimiterProcessor::prepare(SampleRate sampleRate, BufferSize, ChannelCount channels) {
+void LimiterProcessor::prepare(SampleRate sampleRate, BufferSize maxBlock, ChannelCount channels) {
     sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
+    capRing_.assign(static_cast<size_t>(maxBlock) + lookaheadSamples_ + 2, 1.0f);
     lookaheadDelay_.prepare(channels, lookaheadSamples_);
     lookaheadDelay_.setDelaySamples(lookaheadSamples_);
     reset();
@@ -634,6 +635,8 @@ void LimiterProcessor::prepare(SampleRate sampleRate, BufferSize, ChannelCount c
 void LimiterProcessor::reset() noexcept {
     lookaheadDelay_.reset();
     gainSmooth_ = 1.0f;
+    std::fill(capRing_.begin(), capRing_.end(), 1.0f);
+    absPos_ = 0;
 }
 
 void LimiterProcessor::setParameters(float ceilingDb, float driveDb, float releaseMs) noexcept {
@@ -678,21 +681,45 @@ void LimiterProcessor::process(AudioBuffer& buffer, BufferSize numFrames) noexce
         }
     }
 
-    lookaheadDelay_.process(buffer, numFrames);
-
     float* l = buffer.channelData(0);
     float* r = buffer.channels() > 1 ? buffer.channelData(1) : nullptr;
+
+    // MED-01: true lookahead. Pass 1 computes the gain each INPUT sample needs and back-propagates a
+    // linear ramp over the previous `lookaheadSamples_` positions, so the gain reaches the required
+    // value exactly when the (delayed) peak sample is output - no hard 0-sample attack.
+    const size_t ringSize = capRing_.size();
+    const uint32_t L = lookaheadSamples_;
+    if (ringSize < static_cast<size_t>(numFrames) + L + 1) return; // not prepared for this block size
     for (BufferSize i = 0; i < numFrames; ++i) {
         const float peak = r ? std::max(std::fabs(l[i]), std::fabs(r[i])) : std::fabs(l[i]);
-        const float desiredGain = (peak > ceilingLin && peak > 1e-9f) ? (ceilingLin / peak) : 1.0f;
-        if (desiredGain < gainSmooth_) {
-            gainSmooth_ = desiredGain; // instant brickwall attack
+        const float req = (peak > ceilingLin && peak > 1e-9f) ? (ceilingLin / peak) : 1.0f;
+        const uint64_t n = absPos_ + i;
+        capRing_[n % ringSize] = req;
+        if (req < 1.0f) {
+            const uint64_t reach = std::min<uint64_t>(n, L);
+            for (uint64_t k = 1; k <= reach; ++k) {
+                const float lim = req + (1.0f - req) * static_cast<float>(k) / static_cast<float>(L + 1);
+                float& c = capRing_[(n - k) % ringSize];
+                if (lim < c) c = lim;
+            }
+        }
+    }
+
+    lookaheadDelay_.process(buffer, numFrames);
+
+    for (BufferSize i = 0; i < numFrames; ++i) {
+        const int64_t m = static_cast<int64_t>(absPos_ + i) - static_cast<int64_t>(L);
+        const float cap = (m >= 0) ? capRing_[static_cast<uint64_t>(m) % ringSize] : 1.0f;
+        if (cap < gainSmooth_) {
+            gainSmooth_ = cap;
         } else {
-            gainSmooth_ = relCoeff * gainSmooth_ + (1.0f - relCoeff) * desiredGain;
+            gainSmooth_ = relCoeff * gainSmooth_ + (1.0f - relCoeff) * cap;
+            if (gainSmooth_ > cap) gainSmooth_ = cap;
         }
         l[i] = std::clamp(l[i] * gainSmooth_, -ceilingLin, ceilingLin);
         if (r) r[i] = std::clamp(r[i] * gainSmooth_, -ceilingLin, ceilingLin);
     }
+    absPos_ += numFrames;
 }
 
 std::vector<std::shared_ptr<IAudioProcessor>> createDefaultJmcSignalFxChain(bool initiallyBypassed) {

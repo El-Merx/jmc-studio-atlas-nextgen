@@ -37,6 +37,11 @@ public:
     /// Deterministic single-block pump (for automated tests without wall-clock jitter).
     void pumpOneBlockDeterministic();
 
+    /// Test hook: drives input channel 0 with a monotonically increasing integer ramp (frame counter)
+    /// instead of silence/loopback, so tests can prove sample-exact contiguity of recorded audio.
+    void enableRampInput(bool on) noexcept { rampInput_.store(on, std::memory_order_release); }
+    [[nodiscard]] uint64_t rampFrameCounter() const noexcept { return rampCounter_.load(std::memory_order_acquire); }
+
 private:
     void audioThreadMain();
 
@@ -50,6 +55,8 @@ private:
     dsp::AudioBuffer outputBuf_;
     dsp::DelayLine loopbackDelay_;
 
+    std::atomic<bool> rampInput_{false};
+    std::atomic<uint64_t> rampCounter_{0};
     std::atomic<bool> opened_{false};
     std::atomic<bool> running_{false};
     std::thread worker_;

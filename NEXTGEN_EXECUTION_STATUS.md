@@ -6,9 +6,9 @@ Build/test: `cmake -S . -B /tmp/b -G Ninja -DCMAKE_CXX_FLAGS="-fsanitize=address
 Forbidden: any legacy ATLAS engine reference. Single final installer `JMCStudioAtlas_NEXTGEN_Setup_x64.exe` only.
 
 ## Findings status (✔ fixed+tested, ◐ partial, ✘ pending)
-CRIT: 01✔ 02✔ 03✔ 04✔ 05✔(TSan 0 warnings!) 06✔ 07✔(host+scanner+Vst3EditorDialog/VSTi UI) 08✔(in-process libav MP4, tail preserved; Win HW encoders physical-pending) 09✔(CANVAS Timeline/PianoRoll/DynamicFX/QSignalBlocker/Routing/AsyncExport/Autosave/About) 10✔
-HIGH: 01✔(D3D11 HLSL + tiled CPU + live CANVAS viewport) 02✔(Win32 Exclusive+PCM16/24+AUTOCONVERTPCM+split UI; physical Win test pending) 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample+UI import) 06✔ 07✔(Master/Bus/Metronome Out 1..12 + UI + JSON v2) 08✔(streaming WAV + realtime bounce UI) 09◐(About/Licenses UI done; installer licenses+ISS next) 10◐(test_canvas_ui_workflows real QtTest done; metronome/mp4/8-video 1080p E2E next)
-MED: 01✔ 02✔ 03✔(engine+persist+full UI inspector) 04✔(TripleBuffer TempoMap+TimeSig UI+MidiClip+SMF+JSON v2) 05✔(proxiesDir+async scan/export QThread) 06✔(zero std::system!)   LOW: 01✔ 02✔ 03✔ 04✘
+CRIT: 01✔ 02✔ 03✔ 04✔ 05✔(TSan 0 warnings) 06✔ 07✔ 08✔ 09✔ 10✔  [10/10 CLOSED]
+HIGH: 01✔ 02✔ 03✔ 04✔ 05✔ 06✔ 07✔ 08✔ 09✔ 10✔  [10/10 CLOSED]
+MED:  01✔ 02✔ 03✔ 04✔ 05✔ 06✔  [6/6 CLOSED]   LOW: 01✔ 02✔ 03✔ 04✔  [4/4 CLOSED]  ==> TOTAL: 30/30 CLOSED
 
 ## Phases
 Phase 0 (safety/paths/hygiene): in progress. Phase 1..6: pending (see roadmap in prior plan: audio engine, VST3, video/AV record, persistence/export, CANVAS UI, E2E+installer).
@@ -80,3 +80,9 @@ Next exact action: Batch 9 — CRIT-09 complete CANVAS professional UI + real Qt
 - `apps/atlas-desktop/src/main.cpp`: eliminated last `std::system(ffmpeg)` call in `--smoke-test` (now uses in-process `AvMp4Writer`, **MED-06 100% closed**).
 - `test_canvas_ui_workflows`: rewritten with real QtTest widget interactions (Transport Play/Stop/BPM/3-4, FX Inspector QSignalBlocker anti-corruption, PianoRoll click-insert, Timeline clip split, Export real-time bounce toggle) — PASS + `JMCStudioAtlas --smoke-test` PASS.
 Next exact action: Batch 10 — HIGH-10 strengthen weak tests (`test_metronome_tap_tempo`, `test_unified_mp4_end_to_end`) + Phase 6 Reference 8-Video 1080p Full Production E2E & Benchmarks (4 & 8 videos @ 1080p, 256 & 512 buffers), then Batch 11 — HIGH-09/LOW-04 installer & docs + final RC build.
+
+## Update (batch 10 & 11 — 30/30 Audit Closure, 33/33 CTest, 8x1080p E2E, Legal/Packaging, Final RC)
+- **HIGH-10**: Strengthened `test_metronome_tap_tempo` (refractory onset detector proving exact 4 clicks + accent), `test_unified_mp4_end_to_end` (in-process libav, tail >= 2.35s, 9:16 60 FPS check), `test_canvas_ui_workflows` (real QtTest widget interactions), and added `test_reference_8video_full_production_e2e` (8 real 1080p videos, VST3/VSTi, all 7 JMC SIGNAL FX, save/reload parity, WAV+MP4 export, 4x/8x 1080p preview benchmarks, 256 & 512 buffer audio benchmarks).
+- **HIGH-09 / LOW-04**: Updated `installer/atlas_setup.iss` (`JMCStudioAtlas_NEXTGEN_Setup_x64.exe`, `.atlasproj` association), `installer/LICENSE_COMPLIANCE.txt`, `installer/licenses/*` (`COPYING.LGPLv2.1.txt`, `LICENSE.LGPLv3.txt`, `LICENSE_VST3_MIT.txt`, `STEINBERG_ASIO_NOTICE.txt`), `docs/DEPENDENCIES_AND_LICENSES.md`, `docs/REQUIREMENTS_TRACEABILITY_MATRIX.md`, `docs/HARDWARE_VALIDATION_MATRIX.md`, and hardened CI smoke test (verifying LGPL DLLs, licenses, 0 `ffmpeg.exe`, and 0 writes into read-only `{app}`).
+- **Local Verification**: 33/33 CTest PASS (ASan+UBSan, 0 warnings), `test_rt_concurrency_tsan` PASS under ThreadSanitizer (0 warnings), 0 `std::system()` in `apps/` & `engine/`.
+- **Next exact action**: Push final commit, trigger SINGLE final RC installer workflow (`build_installer=true`), verify 100% green on Ubuntu + Windows, push final restore tag.

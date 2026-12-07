@@ -1,0 +1,14 @@
+GNU LESSER GENERAL PUBLIC LICENSE — Version 2.1 (FFmpeg 8.1.4 LGPL Shared Build)
+
+JMC Studio ATLAS NEXTGEN dynamically links against unmodified LGPL-2.1-or-later builds of FFmpeg
+(libavformat, libavcodec, libavutil, libswscale, libswresample) built WITHOUT --enable-gpl and WITHOUT --enable-nonfree.
+
+Pinned upstream Windows x64 LGPL shared build:
+  ffmpeg-n8.1.4-4-g49be4137df-win64-lgpl-shared-8.1.zip
+  SHA-256: 3bdd93b78ae63c8a03a9d1c8196d134b6755d1aa24e128309443080a9d690d73
+
+In compliance with Section 6 of the GNU LGPL v2.1:
+- You may replace the FFmpeg DLLs in the installation directory with ABI-compatible LGPL builds.
+- Corresponding FFmpeg 8.1.4 source code is available from https://ffmpeg.org/download.html and
+  https://github.com/BtbN/FFmpeg-Builds/releases (exact build tag matching the archive above).
+- Full LGPL v2.1 text: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt

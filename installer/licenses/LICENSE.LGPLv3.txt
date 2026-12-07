@@ -1,0 +1,8 @@
+GNU LESSER GENERAL PUBLIC LICENSE — Version 3 (Qt 6 Shared Libraries)
+
+JMC Studio ATLAS NEXTGEN dynamically links against Qt 6 (Qt6Core, Qt6Gui, Qt6Widgets) under the GNU LGPL v3.0.
+In compliance with LGPL v3.0:
+- Qt 6 is dynamically linked; users may replace the Qt 6 shared libraries in the installation directory
+  with ABI-compatible builds of Qt 6.
+- Corresponding Qt 6 source code is available at https://download.qt.io/official_releases/qt/
+- Full LGPL v3.0 text: https://www.gnu.org/licenses/lgpl-3.0.txt

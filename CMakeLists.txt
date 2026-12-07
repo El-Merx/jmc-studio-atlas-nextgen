@@ -324,6 +324,7 @@ if (ATLAS_BUILD_TESTS)
         test_audio_import_formats
         test_multichannel_output_routing_and_midi_input
         test_rt_concurrency_tsan
+        test_reference_8video_full_production_e2e
     )
 
     foreach(t ${ATLAS_TEST_TARGETS})

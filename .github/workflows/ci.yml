@@ -121,9 +121,12 @@ jobs:
           $smokeDir = "C:\AtlasSmokeOut"
           New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
           Start-Process -FilePath "dist\JMCStudioAtlas_NEXTGEN_Setup_x64.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$installDir" -Wait -NoNewWindow
-          foreach ($req in @("JMCStudioAtlas.exe", "atlas_plugin_scanner.exe", "plugins\AtlasRefPlugins.vst3")) {
+          foreach ($req in @("JMCStudioAtlas.exe", "atlas_plugin_scanner.exe", "plugins\AtlasRefPlugins.vst3", "LICENSE_COMPLIANCE.txt", "licenses\COPYING.LGPLv2.1.txt", "licenses\LICENSE.LGPLv3.txt", "licenses\LICENSE_VST3_MIT.txt", "licenses\STEINBERG_ASIO_NOTICE.txt")) {
             if (-not (Test-Path "$installDir\$req")) { throw "Missing deployed artifact: $req" }
           }
+          if (-not (Get-ChildItem "$installDir\avcodec-*.dll")) { throw "Missing native LGPL avcodec DLL in installDir" }
+          if (Test-Path "$installDir\ffmpeg.exe") { throw "Unexpected ffmpeg.exe binary found in installDir" }
+          $filesBefore = (Get-ChildItem -Recurse -File "$installDir").FullName | Sort-Object
           $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notlike "*ffmpeg*" -and $_ -notlike "*Qt*" }) -join ';'
           Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
           Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
@@ -136,10 +139,12 @@ jobs:
           if (Test-Path "$smokeDir\stderr.log") { Get-Content "$smokeDir\stderr.log" }
           if ($proc.ExitCode -ne 0) { throw "Installed JMCStudioAtlas.exe --smoke-test failed with exit code $($proc.ExitCode)" }
           if (-not (Test-Path "$smokeDir\smoke_master.mp4")) { throw "Smoke test did not produce smoke_master.mp4" }
+          $filesAfter = (Get-ChildItem -Recurse -File "$installDir").FullName | Sort-Object
+          if (Compare-Object $filesBefore $filesAfter) { throw "CRIT-10 regression: application wrote files into read-only installDir!" }
           Start-Process -FilePath "$installDir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -NoNewWindow
           Start-Sleep -Seconds 2
           if (Test-Path "$installDir\JMCStudioAtlas.exe") { throw "Uninstaller did not remove JMCStudioAtlas.exe" }
-          Write-Host "PASS: Silent install, self-contained Qt6/FFmpeg/VST3 smoke test, and silent uninstall verified!"
+          Write-Host "PASS: Silent install, self-contained Qt6/LGPL-libav/VST3/Licenses smoke test (0 writes to installDir), and silent uninstall verified!"
 
       - name: Upload Final RC Windows x64 Installer (JMCStudioAtlas_NEXTGEN_Setup_x64.exe)
         if: matrix.os == 'windows-latest' && github.event_name == 'workflow_dispatch' && inputs.build_installer == true

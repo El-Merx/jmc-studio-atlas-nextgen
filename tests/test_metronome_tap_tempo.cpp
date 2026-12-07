@@ -50,30 +50,47 @@ int main() {
 
     dsp::AudioBuffer out(2, kBlock);
     SamplePos totalCountIn = 0;
-    int clicksInCountIn = 0;
-    bool prevNonZero = false;
+    std::vector<SamplePos> clickOnsets;
+    std::vector<float> clickPeaks;
+    SamplePos lastOnset = -20000;
 
     while (metro.isInCountIn()) {
         out.clear(kBlock);
         const BufferSize consumed = metro.processRT(0, out, kBlock);
-        totalCountIn += consumed;
         for (BufferSize i = 0; i < consumed; ++i) {
-            const bool active = std::fabs(out.channelData(0)[i]) > 0.05f;
-            if (active && !prevNonZero) {
-                ++clicksInCountIn;
+            const float a = std::fabs(out.channelData(0)[i]);
+            const SamplePos cur = totalCountIn + static_cast<SamplePos>(i);
+            if (a > 0.05f && (cur - lastOnset) > 12000) { // 250 ms refractory window
+                clickOnsets.push_back(cur);
+                clickPeaks.push_back(a);
+                lastOnset = cur;
+            } else if (!clickPeaks.empty() && (cur - lastOnset) < 1000 && a > clickPeaks.back()) {
+                clickPeaks.back() = a;
             }
-            prevNonZero = active;
         }
+        totalCountIn += consumed;
     }
 
     if (totalCountIn != 96000) {
         std::cerr << "FAIL: Consumed count-in samples mismatch: " << totalCountIn << "\n";
         return 1;
     }
-    if (clicksInCountIn < 4) {
-        std::cerr << "FAIL: Expected at least 4 clicks in 4/4 count-in, detected " << clicksInCountIn << "\n";
+    if (clickOnsets.size() != 4) {
+        std::cerr << "FAIL: Expected EXACTLY 4 clicks in 4/4 count-in, detected " << clickOnsets.size() << "\n";
         return 1;
     }
+    for (size_t b = 0; b < 4; ++b) {
+        const SamplePos expected = static_cast<SamplePos>(b) * 24000;
+        if (std::abs(clickOnsets[b] - expected) > 8) {
+            std::cerr << "FAIL: Beat " << b << " onset=" << clickOnsets[b] << " expected=" << expected << "\n";
+            return 1;
+        }
+    }
+    if (clickPeaks[0] <= clickPeaks[1] * 1.15f) {
+        std::cerr << "FAIL: Beat 1 accent (" << clickPeaks[0] << ") not louder than beat 2 (" << clickPeaks[1] << ")\n";
+        return 1;
+    }
+    const int clicksInCountIn = static_cast<int>(clickOnsets.size());
 
     // 3) Verify meter change at sample 96,000 (4/4 -> 3/4)
     const auto& meterBar1 = map.entryAt(48000);

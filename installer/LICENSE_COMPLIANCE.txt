@@ -1,29 +1,21 @@
-JMC Studio ATLAS (Next-Gen) — Third-Party License & Compliance Notices
-======================================================================
+JMC STUDIO ATLAS NEXTGEN — AVISO DE LICENCIAS Y CUMPLIMIENTO COMERCIAL
 
-1. Steinberg VST 3 Plug-In Interfaces (v3.8.1) — MIT License
-   Copyright (c) 2025 Steinberg Media Technologies GmbH. All rights reserved.
-   Permission is hereby granted, free of charge, to any person obtaining a copy
-   of this software and associated documentation files (the "Software"), to deal
-   in the Software without restriction, including without limitation the rights
-   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-   copies of the Software, and to permit persons to whom the Software is
-   furnished to do so, subject to the following conditions:
-   The above copyright notice and this permission notice shall be included in
-   all copies or substantial portions of the Software.
+JMC Studio ATLAS NEXTGEN utiliza las siguientes bibliotecas de terceros compatibles con distribución comercial mediante enlace dinámico:
 
-2. Qt 6 Framework — GNU Lesser General Public License v3.0 (LGPLv3)
-   This application dynamically links to Qt 6 shared libraries (DLLs).
-   Users may replace the Qt 6 DLLs with compatible versions in accordance with
-   LGPLv3. Official Qt source code: https://download.qt.io/official_releases/qt/
+1. FFmpeg 8.1.4 (LGPL-2.1-or-later, compilación LGPL pura sin --enable-gpl ni libx264)
+   - Bibliotecas dinámicas: avcodec, avformat, avutil, swscale, swresample.
+   - El usuario puede sustituir las DLL de FFmpeg por compilaciones compatibles de acuerdo con la LGPL v2.1.
+   - Texto completo y oferta de código fuente: carpeta \licenses\COPYING.LGPLv2.1.txt
 
-3. FFmpeg (Bundled LGPL Shared Build) — GNU Lesser General Public License v2.1+
-   JMC Studio ATLAS bundles an official LGPL-only shared build of FFmpeg
-   (BtbN/FFmpeg-Builds win64-lgpl-shared, zero GPL/nonfree components).
-   Users may replace the FFmpeg DLLs/binaries in accordance with LGPLv2.1+.
-   Official source code: https://ffmpeg.org/download.html
+2. Qt 6 (Core, Gui, Widgets) — LGPL v3.0
+   - Enlazado dinámicamente con las bibliotecas compartidas Qt6Core.dll, Qt6Gui.dll y Qt6Widgets.dll.
+   - Texto completo: carpeta \licenses\LICENSE.LGPLv3.txt
 
-4. Steinberg ASIO Technology
-   ASIO is a trademark and software of Steinberg Media Technologies GmbH.
-   Commercial public distribution requires execution of Steinberg's free
-   ASIO Licensing Agreement (https://www.steinberg.net/developers/prorietary-sdk/).
+3. Steinberg VST3 SDK 3.8.1 — MIT License
+   - VST is a trademark of Steinberg Media Technologies GmbH.
+   - nlohmann/json (MIT License), dr_libs dr_wav/dr_flac/dr_mp3 (MIT-0 / Public Domain).
+   - Texto completo: carpeta \licenses\LICENSE_VST3_MIT.txt
+
+4. Steinberg ASIO Interface
+   - ASIO is a trademark and software of Steinberg Media Technologies GmbH.
+   - Consulte \licenses\STEINBERG_ASIO_NOTICE.txt para requisitos de registro de distribución comercial con Steinberg.

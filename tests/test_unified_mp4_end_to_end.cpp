@@ -7,7 +7,32 @@
 #include <filesystem>
 #include <iostream>
 
+#include "atlas/video/av_mp4_writer.hpp"
+
 namespace fs = std::filesystem;
+
+static bool writeMovingMp4(const std::string& path, uint32_t w, uint32_t h, uint32_t fps, int frames, uint8_t baseR) {
+    atlas::video::AvMp4Writer wr;
+    atlas::video::AvMp4Config cfg;
+    cfg.path = path; cfg.width = w; cfg.height = h; cfg.fps = fps; cfg.audioChannels = 0;
+    if (!wr.open(cfg)) return false;
+    std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4, 255);
+    for (int f = 0; f < frames; ++f) {
+        const uint32_t barX = (static_cast<uint32_t>(f) * 9u) % w;
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * w + x) * 4;
+                const bool bar = (x >= barX && x < barX + 40);
+                rgba[idx + 0] = bar ? 255 : static_cast<uint8_t>((baseR + f * 3) & 0xFF);
+                rgba[idx + 1] = bar ? 255 : static_cast<uint8_t>((x * 255 / w) & 0xFF);
+                rgba[idx + 2] = static_cast<uint8_t>((y * 255 / h) & 0xFF);
+                rgba[idx + 3] = 255;
+            }
+        }
+        if (!wr.writeVideoRGBA(rgba.data())) return false;
+    }
+    return wr.close();
+}
 
 int main() {
     using namespace atlas;
@@ -17,22 +42,11 @@ int main() {
     fs::remove_all(workDir, ec);
     fs::create_directories(workDir, ec);
 
-    const std::string ffmpegBin = video::resolveBundledToolPath("ffmpeg");
-
-    // 1. Generate 2 REAL moving video source files (2.5 seconds each, 30 fps)
+    // 1. Generate 2 REAL moving video source files in-process (2.5 seconds each, 30 fps)
     const std::string vid1 = (workDir / "cam1_moving.mp4").string();
     const std::string vid2 = (workDir / "cam2_moving.mp4").string();
-    std::string cmd1 = "\"" + ffmpegBin +
-        "\" -y -loglevel error -f lavfi -i testsrc2=size=640x360:rate=30:duration=2.5 -c:v mpeg4 -pix_fmt yuv420p \"" + vid1 + "\"";
-    std::string cmd2 = "\"" + ffmpegBin +
-        "\" -y -loglevel error -f lavfi -i smptebars=size=640x360:rate=30:duration=2.5 -c:v mpeg4 -pix_fmt yuv420p \"" + vid2 + "\"";
-#ifdef _WIN32
-    cmd1 = "\"" + cmd1 + "\"";
-    cmd2 = "\"" + cmd2 + "\"";
-#endif
-
-    if (std::system(cmd1.c_str()) != 0 || std::system(cmd2.c_str()) != 0) {
-        std::cerr << "FAIL: Could not generate real moving source MP4s with FFmpeg (" << ffmpegBin << ").\n";
+    if (!writeMovingMp4(vid1, 640, 360, 30, 75, 40) || !writeMovingMp4(vid2, 640, 360, 30, 75, 160)) {
+        std::cerr << "FAIL: Could not generate real moving source MP4s via AvMp4Writer.\n";
         return 1;
     }
 
@@ -82,7 +96,7 @@ int main() {
         return 7;
     }
 
-    // 3. Export FULL Unified MP4 (2.0s + 0.5s tail) via streaming pipe (zero temp .rgba files)
+    // 3. Export FULL Unified MP4 (2.0s + 0.5s tail = 2.5s) via in-process libav
     const std::string fullMp4 = (workDir / "atlas_full_master.mp4").string();
     video::UnifiedExportSettings fullSet;
     fullSet.format = video::ExportFormat::MP4;
@@ -93,7 +107,7 @@ int main() {
     fullSet.audioBlockSize = 256;
     fullSet.aspect = video::AspectRatioMode::Landscape_16_9;
     fullSet.layout = video::LayoutTemplate::Grid_2;
-    fullSet.fps = 15; // Fast deterministic CI verification while testing full 1080p streaming pipeline
+    fullSet.fps = 15;
 
     const auto fullRes = ctrl.exportUnifiedMaster(fullSet);
     if (!fullRes.success || !fs::exists(fullMp4, ec)) {
@@ -101,15 +115,31 @@ int main() {
         return 8;
     }
 
-    // 4. Decode exported MP4 back to verify video stream, audio stream, changing frames, and non-silent audio!
+    // 4. Decode exported MP4 back to verify video stream, audio stream, tail preservation (>=2.35s), and changing frames
     const video::VideoFileMetadata outInfo = video::probeVideoFile(fullMp4);
     if (!outInfo.valid || !outInfo.hasVideo || !outInfo.hasAudio) {
         std::cerr << "FAIL: Exported MP4 missing video or audio stream.\n";
         return 9;
     }
-    if (outInfo.width != 1920 || outInfo.height != 1080 || outInfo.durationSec < 1.5) {
-        std::cerr << "FAIL: Unexpected exported MP4 geometry/duration: "
-                  << outInfo.width << "x" << outInfo.height << " " << outInfo.durationSec << "s\n";
+    if (outInfo.width != 1920 || outInfo.height != 1080 || outInfo.durationSec < 2.35) {
+        std::cerr << "FAIL: Unexpected exported MP4 geometry/tail duration: "
+                  << outInfo.width << "x" << outInfo.height << " " << outInfo.durationSec << "s (expected >= 2.35s)\n";
+        return 10;
+    }
+
+    // 4b. Verify 9:16 Vertical 60 FPS export geometry & frame rate (HIGH-10)
+    const std::string vertMp4 = (workDir / "atlas_vertical_60fps.mp4").string();
+    video::UnifiedExportSettings vertSet = fullSet;
+    vertSet.outputPath = vertMp4;
+    vertSet.rangeTotalSamples = 24000; // 0.5s @ 60 fps = 30 frames
+    vertSet.maxTailSamples = 0;
+    vertSet.aspect = video::AspectRatioMode::Portrait_9_16;
+    vertSet.fps = 60;
+    const auto vertRes = ctrl.exportUnifiedMaster(vertSet);
+    const auto vertInfo = video::probeVideoFile(vertMp4);
+    if (!vertRes.success || !vertInfo.valid || vertInfo.width != 1080 || vertInfo.height != 1920 || vertInfo.fps < 58.0) {
+        std::cerr << "FAIL: 9:16 60 FPS export check failed: " << vertInfo.width << "x" << vertInfo.height
+                  << " @ " << vertInfo.fps << " fps (" << vertRes.errorMessage << ")\n";
         return 10;
     }
 

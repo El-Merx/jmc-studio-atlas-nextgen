@@ -1,0 +1,6 @@
+STEINBERG ASIO TRADEMARK & LICENSING NOTICE
+
+ASIO is a trademark and software of Steinberg Media Technologies GmbH.
+Commercial distribution of binaries incorporating Steinberg ASIO SDK interfaces requires signing and
+returning the Steinberg ASIO Licensing Agreement to Steinberg Media Technologies GmbH
+(https://www.steinberg.net/developers/).

@@ -11,18 +11,40 @@
 #include <windows.h>
 #include <initguid.h>
 #include <combaseapi.h>
+#include <mmreg.h>
+#include <ks.h>
+#include <ksmedia.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>
+
+#ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+#define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
+#endif
+#ifndef AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+#define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
+#endif
 #endif
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <thread>
 #include <vector>
 
 namespace atlas::audio {
+
+namespace {
+enum class WasapiSampleFmt {
+    Float32,
+    Pcm16,
+    Pcm24Packed,
+    Pcm24In32,
+    Pcm32
+};
+} // namespace
 
 #ifdef _WIN32
 namespace {
@@ -36,8 +58,28 @@ std::string wideToUtf8(const wchar_t* wstr) {
     return out;
 }
 
-IMMDevice* findEndpoint(IMMDeviceEnumerator* enumerator, EDataFlow flow, const std::string& requestedId) {
+std::string stripFlowPrefix(std::string s) {
+    if (s.rfind("[OUT] ", 0) == 0) return s.substr(6);
+    if (s.rfind("[IN]  ", 0) == 0) return s.substr(6);
+    if (s.rfind("[IN] ", 0) == 0) return s.substr(5);
+    return s;
+}
+
+bool endpointMatchesFlow(IMMDevice* dev, EDataFlow expectedFlow) {
+    if (!dev) return false;
+    IMMEndpoint* ep = nullptr;
+    if (FAILED(dev->QueryInterface(__uuidof(IMMEndpoint), reinterpret_cast<void**>(&ep))) || !ep) {
+        return true;
+    }
+    EDataFlow actual = eRender;
+    const bool ok = SUCCEEDED(ep->GetDataFlow(&actual)) && (actual == expectedFlow);
+    ep->Release();
+    return ok;
+}
+
+IMMDevice* findEndpoint(IMMDeviceEnumerator* enumerator, EDataFlow flow, const std::string& rawRequestedId) {
     if (!enumerator) return nullptr;
+    const std::string requestedId = stripFlowPrefix(rawRequestedId);
     IMMDevice* dev = nullptr;
     if (!requestedId.empty()) {
         int wlen = MultiByteToWideChar(CP_UTF8, 0, requestedId.c_str(), -1, nullptr, 0);
@@ -45,10 +87,13 @@ IMMDevice* findEndpoint(IMMDeviceEnumerator* enumerator, EDataFlow flow, const s
             std::wstring wid(static_cast<size_t>(wlen), L'\0');
             MultiByteToWideChar(CP_UTF8, 0, requestedId.c_str(), -1, wid.data(), wlen);
             if (SUCCEEDED(enumerator->GetDevice(wid.c_str(), &dev)) && dev) {
-                return dev;
+                if (endpointMatchesFlow(dev, flow)) {
+                    return dev;
+                }
+                dev->Release();
+                dev = nullptr;
             }
         }
-        // Fallback: substring match on friendly name
         IMMDeviceCollection* col = nullptr;
         if (SUCCEEDED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &col)) && col) {
             UINT count = 0;
@@ -84,6 +129,226 @@ IMMDevice* findEndpoint(IMMDeviceEnumerator* enumerator, EDataFlow flow, const s
     return nullptr;
 }
 
+WasapiSampleFmt detectWaveFormat(const WAVEFORMATEX* wf) {
+    if (!wf) return WasapiSampleFmt::Float32;
+    if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return WasapiSampleFmt::Float32;
+    if (wf->wFormatTag == WAVE_FORMAT_PCM) {
+        if (wf->wBitsPerSample == 16) return WasapiSampleFmt::Pcm16;
+        if (wf->wBitsPerSample == 24) return WasapiSampleFmt::Pcm24Packed;
+        if (wf->wBitsPerSample == 32) return WasapiSampleFmt::Pcm32;
+    }
+    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
+        if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) {
+            return WasapiSampleFmt::Float32;
+        }
+        if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_PCM)) {
+            if (wf->wBitsPerSample == 16) return WasapiSampleFmt::Pcm16;
+            if (wf->wBitsPerSample == 24) return WasapiSampleFmt::Pcm24Packed;
+            if (wf->wBitsPerSample == 32) {
+                return (ext->Samples.wValidBitsPerSample == 24) ? WasapiSampleFmt::Pcm24In32 : WasapiSampleFmt::Pcm32;
+            }
+        }
+    }
+    return WasapiSampleFmt::Float32;
+}
+
+void buildExtensibleFormat(WAVEFORMATEXTENSIBLE& wfx, uint32_t sampleRate, uint16_t channels, WasapiSampleFmt fmt) {
+    std::memset(&wfx, 0, sizeof(wfx));
+    wfx.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    wfx.Format.nChannels = std::max<uint16_t>(1, channels);
+    wfx.Format.nSamplesPerSec = sampleRate;
+    wfx.Format.cbSize = 22;
+    if (channels == 1) wfx.dwChannelMask = SPEAKER_FRONT_CENTER;
+    else if (channels == 2) wfx.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    else wfx.dwChannelMask = 0;
+
+    switch (fmt) {
+        case WasapiSampleFmt::Float32:
+            wfx.Format.wBitsPerSample = 32;
+            wfx.Samples.wValidBitsPerSample = 32;
+            wfx.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+            break;
+        case WasapiSampleFmt::Pcm24In32:
+            wfx.Format.wBitsPerSample = 32;
+            wfx.Samples.wValidBitsPerSample = 24;
+            wfx.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+            break;
+        case WasapiSampleFmt::Pcm32:
+            wfx.Format.wBitsPerSample = 32;
+            wfx.Samples.wValidBitsPerSample = 32;
+            wfx.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+            break;
+        case WasapiSampleFmt::Pcm24Packed:
+            wfx.Format.wBitsPerSample = 24;
+            wfx.Samples.wValidBitsPerSample = 24;
+            wfx.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+            break;
+        case WasapiSampleFmt::Pcm16:
+            wfx.Format.wBitsPerSample = 16;
+            wfx.Samples.wValidBitsPerSample = 16;
+            wfx.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+            break;
+    }
+    wfx.Format.nBlockAlign = static_cast<WORD>((wfx.Format.nChannels * wfx.Format.wBitsPerSample) / 8);
+    wfx.Format.nAvgBytesPerSec = wfx.Format.nSamplesPerSec * wfx.Format.nBlockAlign;
+}
+
+bool negotiateExclusiveFormat(IAudioClient* client,
+                              uint32_t requestedSr,
+                              uint16_t requestedCh,
+                              WAVEFORMATEXTENSIBLE& outWfx,
+                              WasapiSampleFmt& outFmt) {
+    const uint32_t rates[] = {requestedSr > 0 ? requestedSr : 48000u, 48000u, 44100u, 96000u};
+    std::vector<uint16_t> chans;
+    if (requestedCh > 0) chans.push_back(requestedCh);
+    if (requestedCh != 2) chans.push_back(2);
+    if (requestedCh != 1) chans.push_back(1);
+
+    const WasapiSampleFmt fmts[] = {
+        WasapiSampleFmt::Float32,
+        WasapiSampleFmt::Pcm24In32,
+        WasapiSampleFmt::Pcm32,
+        WasapiSampleFmt::Pcm24Packed,
+        WasapiSampleFmt::Pcm16
+    };
+
+    for (uint32_t sr : rates) {
+        for (uint16_t ch : chans) {
+            for (WasapiSampleFmt f : fmts) {
+                WAVEFORMATEXTENSIBLE cand{};
+                buildExtensibleFormat(cand, sr, ch, f);
+                if (client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &cand.Format, nullptr) == S_OK) {
+                    outWfx = cand;
+                    outFmt = f;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+HRESULT initializeExclusiveAligned(IMMDevice* device,
+                                   IAudioClient*& client,
+                                   const WAVEFORMATEX* fmt,
+                                   BufferSize requestedFrames) {
+    REFERENCE_TIME minPeriod = 0, defPeriod = 0;
+    client->GetDevicePeriod(&defPeriod, &minPeriod);
+    REFERENCE_TIME hns = static_cast<REFERENCE_TIME>(
+        (10000000.0 * static_cast<double>(requestedFrames)) / static_cast<double>(fmt->nSamplesPerSec) + 0.5);
+    if (minPeriod > 0 && hns < minPeriod) hns = minPeriod;
+    if (hns < 10000) hns = 10000;
+
+    HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    hns, hns, fmt, nullptr);
+    if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+        // Official Microsoft MSDN buffer-size alignment recovery sequence for Exclusive mode
+        UINT32 alignedFrames = 0;
+        if (SUCCEEDED(client->GetBufferSize(&alignedFrames)) && alignedFrames > 0) {
+            client->Release();
+            client = nullptr;
+            if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                        reinterpret_cast<void**>(&client))) || !client) {
+                return E_FAIL;
+            }
+            hns = static_cast<REFERENCE_TIME>(
+                (10000000.0 * static_cast<double>(alignedFrames)) / static_cast<double>(fmt->nSamplesPerSec) + 0.5);
+            hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    hns, hns, fmt, nullptr);
+        }
+    }
+    return hr;
+}
+
+void decodeInterleavedToFloat(const BYTE* src, float* dstInterleaved, UINT32 frames, ChannelCount ch, WasapiSampleFmt fmt) noexcept {
+    const size_t total = static_cast<size_t>(frames) * ch;
+    switch (fmt) {
+        case WasapiSampleFmt::Float32:
+            std::memcpy(dstInterleaved, src, total * sizeof(float));
+            break;
+        case WasapiSampleFmt::Pcm16: {
+            const auto* s = reinterpret_cast<const int16_t*>(src);
+            constexpr float kScale = 1.0f / 32768.0f;
+            for (size_t i = 0; i < total; ++i) dstInterleaved[i] = static_cast<float>(s[i]) * kScale;
+            break;
+        }
+        case WasapiSampleFmt::Pcm24Packed: {
+            constexpr float kScale = 1.0f / 8388608.0f;
+            for (size_t i = 0; i < total; ++i) {
+                const uint8_t* p = src + i * 3;
+                int32_t v = static_cast<int32_t>(p[0]) | (static_cast<int32_t>(p[1]) << 8) | (static_cast<int32_t>(p[2]) << 16);
+                if (v & 0x00800000) v |= ~0x00FFFFFF;
+                dstInterleaved[i] = static_cast<float>(v) * kScale;
+            }
+            break;
+        }
+        case WasapiSampleFmt::Pcm24In32:
+        case WasapiSampleFmt::Pcm32: {
+            // In WAVEFORMATEXTENSIBLE 24-in-32, valid bits are MSB-aligned (high 24 bits of 32-bit word)
+            const auto* s = reinterpret_cast<const int32_t*>(src);
+            constexpr float kScale = 1.0f / 2147483648.0f;
+            for (size_t i = 0; i < total; ++i) dstInterleaved[i] = static_cast<float>(s[i]) * kScale;
+            break;
+        }
+    }
+}
+
+void encodePlanarFloatToWasapi(const dsp::AudioBuffer& srcPlanar, BYTE* dst, UINT32 frames, ChannelCount hwCh, WasapiSampleFmt fmt) noexcept {
+    switch (fmt) {
+        case WasapiSampleFmt::Float32: {
+            auto* out = reinterpret_cast<float*>(dst);
+            for (UINT32 i = 0; i < frames; ++i) {
+                for (ChannelCount c = 0; c < hwCh; ++c) {
+                    const float v = (c < srcPlanar.channels()) ? srcPlanar.channelData(c)[i] : 0.0f;
+                    out[static_cast<size_t>(i) * hwCh + c] = v;
+                }
+            }
+            break;
+        }
+        case WasapiSampleFmt::Pcm16: {
+            auto* out = reinterpret_cast<int16_t*>(dst);
+            for (UINT32 i = 0; i < frames; ++i) {
+                for (ChannelCount c = 0; c < hwCh; ++c) {
+                    const float v = std::clamp((c < srcPlanar.channels()) ? srcPlanar.channelData(c)[i] : 0.0f, -1.0f, 1.0f);
+                    out[static_cast<size_t>(i) * hwCh + c] = static_cast<int16_t>(v * 32767.0f);
+                }
+            }
+            break;
+        }
+        case WasapiSampleFmt::Pcm24Packed: {
+            for (UINT32 i = 0; i < frames; ++i) {
+                for (ChannelCount c = 0; c < hwCh; ++c) {
+                    const float v = std::clamp((c < srcPlanar.channels()) ? srcPlanar.channelData(c)[i] : 0.0f, -1.0f, 1.0f);
+                    const int32_t iv = static_cast<int32_t>(static_cast<double>(v) * 8388607.0);
+                    BYTE* p = dst + (static_cast<size_t>(i) * hwCh + c) * 3;
+                    p[0] = static_cast<BYTE>(iv & 0xFF);
+                    p[1] = static_cast<BYTE>((iv >> 8) & 0xFF);
+                    p[2] = static_cast<BYTE>((iv >> 16) & 0xFF);
+                }
+            }
+            break;
+        }
+        case WasapiSampleFmt::Pcm24In32:
+        case WasapiSampleFmt::Pcm32: {
+            auto* out = reinterpret_cast<int32_t*>(dst);
+            const int32_t mask = (fmt == WasapiSampleFmt::Pcm24In32) ? ~0xFF : ~0;
+            for (UINT32 i = 0; i < frames; ++i) {
+                for (ChannelCount c = 0; c < hwCh; ++c) {
+                    const float v = std::clamp((c < srcPlanar.channels()) ? srcPlanar.channelData(c)[i] : 0.0f, -1.0f, 1.0f);
+                    out[static_cast<size_t>(i) * hwCh + c] =
+                        static_cast<int32_t>(static_cast<double>(v) * 2147483647.0) & mask;
+                }
+            }
+            break;
+        }
+    }
+}
+
+bool isDeviceInvalidatedHr(HRESULT hr) noexcept {
+    return hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING;
+}
+
 } // namespace
 #endif
 
@@ -95,10 +360,13 @@ struct WasapiBackend::Impl {
     uint32_t engineBufferSamples{0};
     ChannelCount captureHwChannels{0};
     ChannelCount renderHwChannels{2};
+    WasapiSampleFmt renderFmt{WasapiSampleFmt::Float32};
+    WasapiSampleFmt captureFmt{WasapiSampleFmt::Float32};
     dsp::AudioBuffer inputBuf;
     dsp::AudioBuffer outputBuf;
-    core::SpscRingBuffer<float> captureBridge{48000 * 4};
+    core::SpscRingBuffer<float> captureBridge{48000 * 8};
     std::vector<float> rtCaptureInterleaved;
+    std::vector<float> captureConvertScratch;
     std::thread renderThread;
     std::thread captureThread;
 #ifdef _WIN32
@@ -135,6 +403,17 @@ std::vector<AudioDeviceInfo> WasapiBackend::enumerateDevices() {
                                    __uuidof(IMMDeviceEnumerator),
                                    reinterpret_cast<void**>(&enumerator))) && enumerator) {
         auto scanFlow = [&](EDataFlow flow) {
+            LPWSTR defaultIdW = nullptr;
+            std::string defaultIdStr;
+            IMMDevice* defDev = nullptr;
+            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, eConsole, &defDev)) && defDev) {
+                if (SUCCEEDED(defDev->GetId(&defaultIdW)) && defaultIdW) {
+                    defaultIdStr = wideToUtf8(defaultIdW);
+                    CoTaskMemFree(defaultIdW);
+                }
+                defDev->Release();
+            }
+
             IMMDeviceCollection* collection = nullptr;
             if (SUCCEEDED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &collection)) && collection) {
                 UINT count = 0;
@@ -182,8 +461,8 @@ std::vector<AudioDeviceInfo> WasapiBackend::enumerateDevices() {
                         info.backend = type();
                         info.maxInputChannels = (flow == eCapture) ? ch : 0;
                         info.maxOutputChannels = (flow == eRender) ? ch : 0;
-                        info.supportedSampleRates = {sr};
-                        info.isDefault = (i == 0);
+                        info.supportedSampleRates = {sr, 48000.0, 44100.0};
+                        info.isDefault = (!defaultIdStr.empty() && idStr == defaultIdStr) || (defaultIdStr.empty() && i == 0);
                         result.push_back(std::move(info));
 
                         dev->Release();
@@ -207,6 +486,7 @@ std::vector<AudioDeviceInfo> WasapiBackend::enumerateDevices() {
 
 bool WasapiBackend::open(const AudioStreamConfig& config, AudioCallback callback) {
     close();
+    resetRequested_.store(false, std::memory_order_release);
 #ifndef _WIN32
     (void)config;
     (void)callback;
@@ -228,13 +508,8 @@ bool WasapiBackend::open(const AudioStreamConfig& config, AudioCallback callback
 
     const std::string outId = !config.outputDeviceId.empty() ? config.outputDeviceId : config.deviceId;
     impl_->renderDevice = findEndpoint(enumerator, eRender, outId);
-    if (!impl_->renderDevice) {
-        enumerator->Release();
-        close();
-        return false;
-    }
-
-    if (FAILED(impl_->renderDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+    if (!impl_->renderDevice ||
+        FAILED(impl_->renderDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                              reinterpret_cast<void**>(&impl_->renderClient))) ||
         !impl_->renderClient) {
         enumerator->Release();
@@ -242,26 +517,65 @@ bool WasapiBackend::open(const AudioStreamConfig& config, AudioCallback callback
         return false;
     }
 
-    WAVEFORMATEX* renderMixFmt = nullptr;
-    if (FAILED(impl_->renderClient->GetMixFormat(&renderMixFmt)) || !renderMixFmt) {
-        enumerator->Release();
-        close();
-        return false;
+    const uint32_t reqSr = config.sampleRate > 0.0 ? static_cast<uint32_t>(std::lround(config.sampleRate)) : 48000u;
+    const BufferSize reqBuf = config.bufferSize > 0 ? config.bufferSize : kRecommendedDefaultBufferSize;
+    HRESULT hr = E_FAIL;
+
+    if (exclusiveMode_) {
+        // HIGH-02: Never pass GetMixFormat() to Exclusive mode! Negotiate supported format + align buffer size.
+        WAVEFORMATEXTENSIBLE exclFmt{};
+        WasapiSampleFmt chosenFmt = WasapiSampleFmt::Float32;
+        if (!negotiateExclusiveFormat(impl_->renderClient, reqSr,
+                                      static_cast<uint16_t>(std::max<ChannelCount>(2, config.outputChannels)),
+                                      exclFmt, chosenFmt)) {
+            enumerator->Release();
+            close();
+            return false;
+        }
+        hr = initializeExclusiveAligned(impl_->renderDevice, impl_->renderClient, &exclFmt.Format, reqBuf);
+        actualSampleRate_ = static_cast<double>(exclFmt.Format.nSamplesPerSec);
+        impl_->renderHwChannels = exclFmt.Format.nChannels;
+        impl_->renderFmt = chosenFmt;
+    } else {
+        WAVEFORMATEX* renderMixFmt = nullptr;
+        if (FAILED(impl_->renderClient->GetMixFormat(&renderMixFmt)) || !renderMixFmt) {
+            enumerator->Release();
+            close();
+            return false;
+        }
+        impl_->renderFmt = detectWaveFormat(renderMixFmt);
+        impl_->renderHwChannels = renderMixFmt->nChannels;
+
+        REFERENCE_TIME hnsDuration = static_cast<REFERENCE_TIME>(
+            (10000000.0 * static_cast<double>(reqBuf)) / static_cast<double>(reqSr));
+        if (hnsDuration < 10000) hnsDuration = 10000;
+
+        // If requested SR differs from desktop mixer SR, use WASAPI kernel SRC (AUTOCONVERTPCM)
+        if (reqSr > 0 && renderMixFmt->nSamplesPerSec != reqSr) {
+            const size_t fmtBytes = sizeof(WAVEFORMATEX) + renderMixFmt->cbSize;
+            std::vector<uint8_t> customCopy(fmtBytes);
+            std::memcpy(customCopy.data(), renderMixFmt, fmtBytes);
+            auto* customFmt = reinterpret_cast<WAVEFORMATEX*>(customCopy.data());
+            customFmt->nSamplesPerSec = reqSr;
+            customFmt->nAvgBytesPerSec = customFmt->nSamplesPerSec * customFmt->nBlockAlign;
+            hr = impl_->renderClient->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                hnsDuration, 0, customFmt, nullptr);
+            if (SUCCEEDED(hr)) {
+                actualSampleRate_ = static_cast<double>(reqSr);
+            }
+        }
+        if (FAILED(hr)) {
+            hnsDuration = static_cast<REFERENCE_TIME>(
+                (10000000.0 * static_cast<double>(reqBuf)) / static_cast<double>(renderMixFmt->nSamplesPerSec));
+            if (hnsDuration < 10000) hnsDuration = 10000;
+            hr = impl_->renderClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                                 hnsDuration, 0, renderMixFmt, nullptr);
+            actualSampleRate_ = static_cast<double>(renderMixFmt->nSamplesPerSec);
+        }
+        CoTaskMemFree(renderMixFmt);
     }
-
-    const AUDCLNT_SHAREMODE shareMode =
-        exclusiveMode_ ? AUDCLNT_SHAREMODE_EXCLUSIVE : AUDCLNT_SHAREMODE_SHARED;
-    REFERENCE_TIME hnsDuration =
-        static_cast<REFERENCE_TIME>((10000000.0 * static_cast<double>(config.bufferSize)) /
-                                    static_cast<double>(renderMixFmt->nSamplesPerSec));
-    if (hnsDuration < 10000) hnsDuration = 10000;
-
-    HRESULT hr = impl_->renderClient->Initialize(shareMode, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                                 hnsDuration, exclusiveMode_ ? hnsDuration : 0,
-                                                 renderMixFmt, nullptr);
-    actualSampleRate_ = static_cast<double>(renderMixFmt->nSamplesPerSec);
-    impl_->renderHwChannels = renderMixFmt->nChannels;
-    CoTaskMemFree(renderMixFmt);
 
     if (FAILED(hr)) {
         enumerator->Release();
@@ -286,34 +600,78 @@ bool WasapiBackend::open(const AudioStreamConfig& config, AudioCallback callback
             static_cast<uint32_t>((static_cast<double>(outLat) / 10000000.0) * actualSampleRate_);
     }
 
-    // Optional full-duplex capture endpoint (enabled when inputChannels > 0)
+    // Optional full-duplex capture endpoint matched to `actualSampleRate_` (zero SR drift!)
     impl_->captureHwChannels = 0;
     if (config.inputChannels > 0 || !config.selectedInputChannels.empty()) {
-        impl_->captureDevice = findEndpoint(enumerator, eCapture, config.inputDeviceId);
+        const std::string inId = !config.inputDeviceId.empty() ? config.inputDeviceId : config.deviceId;
+        impl_->captureDevice = findEndpoint(enumerator, eCapture, inId);
         if (impl_->captureDevice &&
             SUCCEEDED(impl_->captureDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                                      reinterpret_cast<void**>(&impl_->captureClient))) &&
             impl_->captureClient) {
-            WAVEFORMATEX* capFmt = nullptr;
-            if (SUCCEEDED(impl_->captureClient->GetMixFormat(&capFmt)) && capFmt) {
-                if (SUCCEEDED(impl_->captureClient->Initialize(shareMode, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                                               hnsDuration, exclusiveMode_ ? hnsDuration : 0,
-                                                               capFmt, nullptr))) {
-                    impl_->captureEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                    if (impl_->captureEvent &&
-                        SUCCEEDED(impl_->captureClient->SetEventHandle(impl_->captureEvent)) &&
-                        SUCCEEDED(impl_->captureClient->GetBufferSize(&impl_->captureBufferFrames)) &&
-                        SUCCEEDED(impl_->captureClient->GetService(__uuidof(IAudioCaptureClient),
-                                                                   reinterpret_cast<void**>(&impl_->captureService)))) {
-                        impl_->captureHwChannels = capFmt->nChannels;
-                        REFERENCE_TIME inLat = 0;
-                        if (SUCCEEDED(impl_->captureClient->GetStreamLatency(&inLat))) {
-                            impl_->driverInputSamples =
-                                static_cast<uint32_t>((static_cast<double>(inLat) / 10000000.0) * actualSampleRate_);
-                        }
+            const uint32_t targetCapSr = static_cast<uint32_t>(std::lround(actualSampleRate_));
+            HRESULT capHr = E_FAIL;
+
+            if (exclusiveMode_) {
+                WAVEFORMATEXTENSIBLE capExcl{};
+                WasapiSampleFmt capChosen = WasapiSampleFmt::Float32;
+                if (negotiateExclusiveFormat(impl_->captureClient, targetCapSr,
+                                             static_cast<uint16_t>(std::max<ChannelCount>(1, config.inputChannels)),
+                                             capExcl, capChosen) &&
+                    capExcl.Format.nSamplesPerSec == targetCapSr) {
+                    capHr = initializeExclusiveAligned(impl_->captureDevice, impl_->captureClient,
+                                                       &capExcl.Format, impl_->renderBufferFrames);
+                    if (SUCCEEDED(capHr)) {
+                        impl_->captureHwChannels = capExcl.Format.nChannels;
+                        impl_->captureFmt = capChosen;
                     }
                 }
-                CoTaskMemFree(capFmt);
+            } else {
+                WAVEFORMATEX* capFmt = nullptr;
+                if (SUCCEEDED(impl_->captureClient->GetMixFormat(&capFmt)) && capFmt) {
+                    impl_->captureFmt = detectWaveFormat(capFmt);
+                    const ChannelCount capCh = capFmt->nChannels;
+                    const REFERENCE_TIME capHns = static_cast<REFERENCE_TIME>(
+                        (10000000.0 * static_cast<double>(impl_->renderBufferFrames)) / actualSampleRate_);
+
+                    if (capFmt->nSamplesPerSec != targetCapSr) {
+                        const size_t fmtBytes = sizeof(WAVEFORMATEX) + capFmt->cbSize;
+                        std::vector<uint8_t> customCopy(fmtBytes);
+                        std::memcpy(customCopy.data(), capFmt, fmtBytes);
+                        auto* customCap = reinterpret_cast<WAVEFORMATEX*>(customCopy.data());
+                        customCap->nSamplesPerSec = targetCapSr;
+                        customCap->nAvgBytesPerSec = customCap->nSamplesPerSec * customCap->nBlockAlign;
+                        capHr = impl_->captureClient->Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                            capHns, 0, customCap, nullptr);
+                    } else {
+                        capHr = impl_->captureClient->Initialize(
+                            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            capHns, 0, capFmt, nullptr);
+                    }
+                    if (SUCCEEDED(capHr)) {
+                        impl_->captureHwChannels = capCh;
+                    }
+                    CoTaskMemFree(capFmt);
+                }
+            }
+
+            if (SUCCEEDED(capHr)) {
+                impl_->captureEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (impl_->captureEvent &&
+                    SUCCEEDED(impl_->captureClient->SetEventHandle(impl_->captureEvent)) &&
+                    SUCCEEDED(impl_->captureClient->GetBufferSize(&impl_->captureBufferFrames)) &&
+                    SUCCEEDED(impl_->captureClient->GetService(__uuidof(IAudioCaptureClient),
+                                                               reinterpret_cast<void**>(&impl_->captureService)))) {
+                    REFERENCE_TIME inLat = 0;
+                    if (SUCCEEDED(impl_->captureClient->GetStreamLatency(&inLat))) {
+                        impl_->driverInputSamples =
+                            static_cast<uint32_t>((static_cast<double>(inLat) / 10000000.0) * actualSampleRate_);
+                    }
+                } else {
+                    impl_->captureHwChannels = 0;
+                }
             }
         }
     }
@@ -334,6 +692,8 @@ bool WasapiBackend::open(const AudioStreamConfig& config, AudioCallback callback
     impl_->inputBuf.allocate(inCh, actualBufferSize_);
     impl_->outputBuf.allocate(outCh, actualBufferSize_);
     impl_->rtCaptureInterleaved.assign(static_cast<size_t>(actualBufferSize_) * inCh, 0.0f);
+    const uint32_t capScratchFrames = std::max<uint32_t>(actualBufferSize_ * 4u, 4096u);
+    impl_->captureConvertScratch.assign(static_cast<size_t>(capScratchFrames) * inCh, 0.0f);
     impl_->captureBridge.reset();
     return true;
 #endif
@@ -346,7 +706,7 @@ bool WasapiBackend::start() {
     if (!impl_->renderClient || running_.load(std::memory_order_acquire)) {
         return false;
     }
-    if (impl_->captureClient) {
+    if (impl_->captureClient && impl_->captureHwChannels > 0) {
         impl_->captureClient->Start();
     }
     if (FAILED(impl_->renderClient->Start())) {
@@ -366,16 +726,36 @@ bool WasapiBackend::start() {
                     continue;
                 }
                 UINT32 packetFrames = 0;
-                while (SUCCEEDED(impl_->captureService->GetNextPacketSize(&packetFrames)) && packetFrames > 0) {
+                for (;;) {
+                    const HRESULT phr = impl_->captureService->GetNextPacketSize(&packetFrames);
+                    if (isDeviceInvalidatedHr(phr)) {
+                        resetRequested_.store(true, std::memory_order_release);
+                        break;
+                    }
+                    if (FAILED(phr) || packetFrames == 0) break;
+
                     BYTE* data = nullptr;
                     UINT32 numFrames = 0;
                     DWORD flags = 0;
-                    if (SUCCEEDED(impl_->captureService->GetBuffer(&data, &numFrames, &flags, nullptr, nullptr))) {
-                        if (data && !(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
-                            impl_->captureBridge.push(reinterpret_cast<const float*>(data),
-                                                      static_cast<size_t>(numFrames) * ch);
+                    const HRESULT ghr = impl_->captureService->GetBuffer(&data, &numFrames, &flags, nullptr, nullptr);
+                    if (isDeviceInvalidatedHr(ghr)) {
+                        resetRequested_.store(true, std::memory_order_release);
+                        break;
+                    }
+                    if (SUCCEEDED(ghr)) {
+                        const size_t samples = static_cast<size_t>(numFrames) * ch;
+                        if (samples <= impl_->captureConvertScratch.size()) {
+                            if (data && !(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
+                                decodeInterleavedToFloat(data, impl_->captureConvertScratch.data(),
+                                                         numFrames, ch, impl_->captureFmt);
+                            } else {
+                                std::memset(impl_->captureConvertScratch.data(), 0, samples * sizeof(float));
+                            }
+                            impl_->captureBridge.push(impl_->captureConvertScratch.data(), samples);
                         }
                         impl_->captureService->ReleaseBuffer(numFrames);
+                    } else {
+                        break;
                     }
                 }
             }
@@ -392,16 +772,26 @@ bool WasapiBackend::start() {
             }
             UINT32 padding = 0;
             if (!exclusiveMode_) {
-                if (FAILED(impl_->renderClient->GetCurrentPadding(&padding))) {
-                    continue;
+                const HRESULT phr = impl_->renderClient->GetCurrentPadding(&padding);
+                if (isDeviceInvalidatedHr(phr)) {
+                    resetRequested_.store(true, std::memory_order_release);
+                    break;
                 }
+                if (FAILED(phr)) continue;
             }
-            const UINT32 framesToWrite = impl_->renderBufferFrames - padding;
-            if (framesToWrite == 0) {
+            const UINT32 framesToWrite = (impl_->renderBufferFrames > padding)
+                                             ? (impl_->renderBufferFrames - padding)
+                                             : 0;
+            if (framesToWrite == 0 || framesToWrite > actualBufferSize_) {
                 continue;
             }
             BYTE* dst = nullptr;
-            if (SUCCEEDED(impl_->renderService->GetBuffer(framesToWrite, &dst)) && dst != nullptr) {
+            const HRESULT bhr = impl_->renderService->GetBuffer(framesToWrite, &dst);
+            if (isDeviceInvalidatedHr(bhr)) {
+                resetRequested_.store(true, std::memory_order_release);
+                break;
+            }
+            if (SUCCEEDED(bhr) && dst != nullptr) {
                 impl_->inputBuf.clear(framesToWrite);
                 if (impl_->captureHwChannels > 0) {
                     const size_t wanted = static_cast<size_t>(framesToWrite) * impl_->captureHwChannels;
@@ -419,15 +809,13 @@ bool WasapiBackend::start() {
                 impl_->outputBuf.clear(framesToWrite);
                 impl_->callback(impl_->inputBuf, impl_->outputBuf, framesToWrite);
 
-                float* outFloat = reinterpret_cast<float*>(dst);
-                const ChannelCount ch = impl_->renderHwChannels;
-                for (UINT32 i = 0; i < framesToWrite; ++i) {
-                    for (ChannelCount c = 0; c < ch; ++c) {
-                        const ChannelCount srcCh = c < impl_->outputBuf.channels() ? c : 0;
-                        outFloat[static_cast<size_t>(i) * ch + c] = impl_->outputBuf.channelData(srcCh)[i];
-                    }
+                encodePlanarFloatToWasapi(impl_->outputBuf, dst, framesToWrite,
+                                          impl_->renderHwChannels, impl_->renderFmt);
+                const HRESULT rhr = impl_->renderService->ReleaseBuffer(framesToWrite, 0);
+                if (isDeviceInvalidatedHr(rhr)) {
+                    resetRequested_.store(true, std::memory_order_release);
+                    break;
                 }
-                impl_->renderService->ReleaseBuffer(framesToWrite, 0);
             }
         }
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
@@ -452,26 +840,16 @@ void WasapiBackend::stop() {
 void WasapiBackend::close() {
     stop();
 #ifdef _WIN32
-    auto safeRelease = [](auto*& ptr) {
-        if (ptr) {
-            ptr->Release();
-            ptr = nullptr;
-        }
-    };
-    safeRelease(impl_->renderService);
-    safeRelease(impl_->renderClient);
-    safeRelease(impl_->renderDevice);
-    safeRelease(impl_->captureService);
-    safeRelease(impl_->captureClient);
-    safeRelease(impl_->captureDevice);
-    if (impl_->renderEvent) {
-        CloseHandle(impl_->renderEvent);
-        impl_->renderEvent = nullptr;
-    }
-    if (impl_->captureEvent) {
-        CloseHandle(impl_->captureEvent);
-        impl_->captureEvent = nullptr;
-    }
+    if (impl_->captureService) { impl_->captureService->Release(); impl_->captureService = nullptr; }
+    if (impl_->captureClient) { impl_->captureClient->Release(); impl_->captureClient = nullptr; }
+    if (impl_->captureDevice) { impl_->captureDevice->Release(); impl_->captureDevice = nullptr; }
+    if (impl_->captureEvent) { CloseHandle(impl_->captureEvent); impl_->captureEvent = nullptr; }
+
+    if (impl_->renderService) { impl_->renderService->Release(); impl_->renderService = nullptr; }
+    if (impl_->renderClient) { impl_->renderClient->Release(); impl_->renderClient = nullptr; }
+    if (impl_->renderDevice) { impl_->renderDevice->Release(); impl_->renderDevice = nullptr; }
+    if (impl_->renderEvent) { CloseHandle(impl_->renderEvent); impl_->renderEvent = nullptr; }
+
     if (impl_->comInitialized) {
         CoUninitialize();
         impl_->comInitialized = false;
@@ -486,7 +864,7 @@ LatencyBreakdown WasapiBackend::latencyBreakdown(uint32_t pluginPdcSamples) cons
     b.driverOutputSamples = impl_->driverOutputSamples;
     b.engineBufferSamples = impl_->engineBufferSamples;
     b.pluginPdcSamples = pluginPdcSamples;
-    b.sampleRate = actualSampleRate_ > 0.0 ? actualSampleRate_ : impl_->config.sampleRate;
+    b.sampleRate = actualSampleRate_ > 0.0 ? actualSampleRate_ : 48000.0;
     return b;
 }
 

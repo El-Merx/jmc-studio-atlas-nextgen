@@ -30,12 +30,16 @@ public:
     void close() override;
 
     [[nodiscard]] bool isRunning() const noexcept override { return running_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool hasResetRequest() const noexcept override { return resetRequested_.load(std::memory_order_acquire); }
     [[nodiscard]] LatencyBreakdown latencyBreakdown(uint32_t pluginPdcSamples = 0) const noexcept override;
     [[nodiscard]] BufferSize actualBufferSize() const noexcept override { return config_.bufferSize; }
     [[nodiscard]] SampleRate actualSampleRate() const noexcept override { return config_.sampleRate; }
 
     /// Deterministic single-block pump (for automated tests without wall-clock jitter).
     void pumpOneBlockDeterministic();
+
+    /// Simulates an ASIO kAsioResetRequest / buffer-size change from the driver control panel.
+    void triggerSimulatedResetRequest(BufferSize newPreferredBufferSize = 512, SampleRate newSampleRate = 0.0) noexcept;
 
     /// Test hook: drives input channel 0 with a monotonically increasing integer ramp (frame counter)
     /// instead of silence/loopback, so tests can prove sample-exact contiguity of recorded audio.
@@ -59,6 +63,7 @@ private:
     std::atomic<uint64_t> rampCounter_{0};
     std::atomic<bool> opened_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> resetRequested_{false};
     std::thread worker_;
 };
 

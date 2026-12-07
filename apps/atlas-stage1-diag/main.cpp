@@ -344,9 +344,6 @@ int main(int argc, char** argv) {
     metronome.setEnabled(mode == DiagMode::Record || mode == DiagMode::Overdub);
     metronome.setGain(0.45f);
 
-    if (mode == DiagMode::Record || mode == DiagMode::Overdub) {
-        metronome.startCountIn(countInBars, 0);
-    }
     if (mode == DiagMode::Loopback) {
         measurer.arm(sampleRate, 0.20f, static_cast<uint32_t>(sampleRate));
     }
@@ -363,6 +360,9 @@ int main(int argc, char** argv) {
             const SamplePos pos = clock.position();
             if (metronome.isInCountIn()) {
                 out.clear(n);
+                graph.setMonitorOnly(true);
+                graph.processBlock(pos, &in, out, n, &telemetry);
+                graph.setMonitorOnly(false);
                 metronome.processRT(pos, out, n);
             } else {
                 if (isRecordLike && recordingStarted.load(std::memory_order_acquire)) {
@@ -406,6 +406,9 @@ int main(int argc, char** argv) {
     clock.configure(actualSr, bpm, 4, 4);
     graph.prepare(actualSr, actualBuf);
     metronome.prepare(actualSr);
+    if ((mode == DiagMode::Record || mode == DiagMode::Overdub) && countInBars > 0) {
+        metronome.startCountIn(countInBars, 0);
+    }
 
     const auto lat = backend->latencyBreakdown(graph.totalGraphLatencySamples());
     std::cout << std::fixed << std::setprecision(3);

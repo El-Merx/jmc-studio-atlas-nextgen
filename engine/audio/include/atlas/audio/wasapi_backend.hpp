@@ -32,6 +32,7 @@ public:
     void close() override;
 
     [[nodiscard]] bool isRunning() const noexcept override { return running_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool hasResetRequest() const noexcept override { return resetRequested_.load(std::memory_order_acquire); }
     [[nodiscard]] LatencyBreakdown latencyBreakdown(uint32_t pluginPdcSamples = 0) const noexcept override;
 
     [[nodiscard]] BufferSize actualBufferSize() const noexcept override { return actualBufferSize_; }
@@ -42,6 +43,7 @@ private:
     std::unique_ptr<Impl> impl_;
     bool exclusiveMode_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> resetRequested_{false};
     BufferSize actualBufferSize_{0};
     SampleRate actualSampleRate_{0.0};
 };

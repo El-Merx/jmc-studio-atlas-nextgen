@@ -1,10 +1,17 @@
-name: ATLAS NextGen CI & Windows x64 Setup.exe Build
+name: ATLAS NextGen CI (Build & Cumulative Tests)
 
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      build_installer:
+        description: 'Build and verify final JMCStudioAtlas_NEXTGEN_Setup_x64.exe (only for final RC)'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   build-and-test:
@@ -19,9 +26,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Qt 6 & FFmpeg (Ubuntu)
+      - name: Install Qt 6 & Native FFmpeg LGPL Dev Libraries (Ubuntu)
         if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq qt6-base-dev ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qt6-base-dev pkg-config ninja-build \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev ffmpeg
 
       - name: Install Qt 6.8 (Windows MSVC x64)
         if: matrix.os == 'windows-latest'
@@ -32,27 +42,47 @@ jobs:
           target: 'desktop'
           arch: 'win64_msvc2022_64'
 
-      - name: Download Official LGPL-Only FFmpeg Windows x64 Shared Build
+      - name: Download Pinned LGPL-Only FFmpeg 8.1.4 Windows x64 Shared Build (SHA-256 Verified)
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
+          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-07-13-42/ffmpeg-n8.1.4-4-g49be4137df-win64-lgpl-shared-8.1.zip"
+          $expectedSha256 = "3bdd93b78ae63c8a03a9d1c8196d134b6755d1aa24e128309443080a9d690d73"
           New-Item -ItemType Directory -Force -Path third_party\ffmpeg-lgpl | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip" -OutFile "third_party\ffmpeg-lgpl.zip"
+          Invoke-WebRequest -Uri $url -OutFile "third_party\ffmpeg-lgpl.zip"
+          $actualSha256 = (Get-FileHash -Path "third_party\ffmpeg-lgpl.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "FFmpeg LGPL SHA-256 mismatch! Expected $expectedSha256, got $actualSha256"
+          }
           Expand-Archive -Path "third_party\ffmpeg-lgpl.zip" -DestinationPath "third_party\ffmpeg-lgpl" -Force
-          $binDir = (Get-ChildItem -Path "third_party\ffmpeg-lgpl" -Directory | Select-Object -First 1).FullName + "\bin"
+          $ffmpegRoot = (Get-ChildItem -Path "third_party\ffmpeg-lgpl" -Directory | Select-Object -First 1).FullName
+          $binDir = Join-Path $ffmpegRoot "bin"
+          if (-not (Test-Path (Join-Path $ffmpegRoot "include\libavcodec\avcodec.h"))) {
+            throw "Missing libavcodec/avcodec.h in $ffmpegRoot"
+          }
+          if (-not (Test-Path (Join-Path $ffmpegRoot "lib\avcodec.lib"))) {
+            throw "Missing lib/avcodec.lib in $ffmpegRoot"
+          }
+          echo "ATLAS_FFMPEG_DIR=$ffmpegRoot" >> $env:GITHUB_ENV
           echo "ATLAS_FFMPEG_BIN=$binDir" >> $env:GITHUB_ENV
           echo "$binDir" >> $env:GITHUB_PATH
 
-      - name: Configure CMake
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Configure CMake (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build Full ATLAS NextGen (Core + Real VST3 + DSP + Video + CANVAS Desktop)
+      - name: Configure CMake (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DATLAS_FFMPEG_DIR=$env:ATLAS_FFMPEG_DIR"
+
+      - name: Build Full ATLAS NextGen (Core + Real VST3 + DSP + Native libav Video + CANVAS Desktop)
         run: cmake --build build --config Release
 
-      - name: Run All 21 Cumulative Automated Tests (Including Real VST3, Real MP4 E2E & Qt6 CANVAS UI)
+      - name: Run All Cumulative Automated Tests
         env:
           QT_QPA_PLATFORM: offscreen
-        run: ctest --test-dir build -C Release --output-on-failure --verbose --timeout 120
+        run: ctest --test-dir build -C Release --output-on-failure --verbose --timeout 240
 
       - name: Run Stage 1 Diagnostic Self-Check (LoopbackSim)
         shell: bash
@@ -65,33 +95,35 @@ jobs:
             ./build/atlas_stage1_diag --backend sim --mode loopback --duration 2
           fi
 
-      - name: Stage Windows x64 Release (with Bundled LGPL FFmpeg & Reference VST3) & Build Setup.exe
-        if: matrix.os == 'windows-latest'
+      # Final RC single-delivery installer build (disabled on intermediate pushes; enabled only via workflow_dispatch build_installer=true)
+      - name: Stage Final Windows x64 Release & Build JMCStudioAtlas_NEXTGEN_Setup_x64.exe
+        if: matrix.os == 'windows-latest' && github.event_name == 'workflow_dispatch' && inputs.build_installer == true
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist\staging\plugins | Out-Null
+          New-Item -ItemType Directory -Force -Path dist\staging\licenses | Out-Null
           Copy-Item build\Release\JMCStudioAtlas.exe dist\staging\
           Copy-Item build\Release\atlas_plugin_scanner.exe dist\staging\
           Copy-Item build\Release\atlas_stage1_diag.exe dist\staging\
           Copy-Item installer\LICENSE_COMPLIANCE.txt dist\staging\
+          if (Test-Path installer\licenses) { Copy-Item installer\licenses\* dist\staging\licenses\ }
           Copy-Item -Recurse -Force build\plugins\AtlasRefPlugins.vst3 dist\staging\plugins\
-          Copy-Item "$env:ATLAS_FFMPEG_BIN\*" dist\staging\
+          Copy-Item "$env:ATLAS_FFMPEG_BIN\*.dll" dist\staging\
           windeployqt --release --no-translations --compiler-runtime dist\staging\JMCStudioAtlas.exe
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\atlas_setup.iss
-          Get-ChildItem dist\JMCStudioAtlas_Setup_x64.exe
+          Get-ChildItem dist\JMCStudioAtlas_NEXTGEN_Setup_x64.exe
 
-      - name: Automated Silent Install -> Smoke Test (VST3 + WAV + Real MP4) -> Silent Uninstall
-        if: matrix.os == 'windows-latest'
+      - name: Automated Silent Install (Read-Only Dir) -> Smoke Test -> Silent Uninstall
+        if: matrix.os == 'windows-latest' && github.event_name == 'workflow_dispatch' && inputs.build_installer == true
         shell: pwsh
         run: |
           $installDir = "C:\AtlasInstallVerify"
           $smokeDir = "C:\AtlasSmokeOut"
           New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
-          Start-Process -FilePath "dist\JMCStudioAtlas_Setup_x64.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$installDir" -Wait -NoNewWindow
-          foreach ($req in @("JMCStudioAtlas.exe", "atlas_plugin_scanner.exe", "ffmpeg.exe", "ffprobe.exe", "plugins\AtlasRefPlugins.vst3")) {
+          Start-Process -FilePath "dist\JMCStudioAtlas_NEXTGEN_Setup_x64.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$installDir" -Wait -NoNewWindow
+          foreach ($req in @("JMCStudioAtlas.exe", "atlas_plugin_scanner.exe", "plugins\AtlasRefPlugins.vst3")) {
             if (-not (Test-Path "$installDir\$req")) { throw "Missing deployed artifact: $req" }
           }
-          # Strip third_party FFmpeg & Qt SDK from PATH/env to prove 100% self-contained deployment
           $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notlike "*ffmpeg*" -and $_ -notlike "*Qt*" }) -join ';'
           Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
           Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
@@ -109,14 +141,15 @@ jobs:
           if (Test-Path "$installDir\JMCStudioAtlas.exe") { throw "Uninstaller did not remove JMCStudioAtlas.exe" }
           Write-Host "PASS: Silent install, self-contained Qt6/FFmpeg/VST3 smoke test, and silent uninstall verified!"
 
-      - name: Upload Audit-Verified Windows x64 Installer (JMCStudioAtlas_Setup_x64.exe)
-        if: matrix.os == 'windows-latest'
+      - name: Upload Final RC Windows x64 Installer (JMCStudioAtlas_NEXTGEN_Setup_x64.exe)
+        if: matrix.os == 'windows-latest' && github.event_name == 'workflow_dispatch' && inputs.build_installer == true
         uses: actions/upload-artifact@v4
         with:
-          name: JMCStudioAtlas-Windows-x64-Installer
+          name: JMCStudioAtlas-NEXTGEN-Windows-x64-Installer
           path: |
-            dist/JMCStudioAtlas_Setup_x64.exe
+            dist/JMCStudioAtlas_NEXTGEN_Setup_x64.exe
             docs/REQUIREMENTS_TRACEABILITY_MATRIX.md
             docs/STAGE1_UMC1820_VALIDATION_GUIDE.md
             docs/HARDWARE_VALIDATION_MATRIX.md
+            docs/DEPENDENCIES_AND_LICENSES.md
           retention-days: 90

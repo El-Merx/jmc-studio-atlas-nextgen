@@ -16,6 +16,11 @@ LoopbackSimBackend::~LoopbackSimBackend() {
     close();
 }
 
+namespace {
+std::atomic<BufferSize> gSimPreferredBuffer{256};
+std::atomic<SampleRate> gSimPreferredSr{0.0};
+} // namespace
+
 std::vector<AudioDeviceInfo> LoopbackSimBackend::enumerateDevices() {
     AudioDeviceInfo dev;
     dev.id = "atlas-sim-umc1820-loopback";
@@ -23,18 +28,35 @@ std::vector<AudioDeviceInfo> LoopbackSimBackend::enumerateDevices() {
     dev.backend = BackendType::LoopbackSim;
     dev.maxInputChannels = 18;
     dev.maxOutputChannels = 20;
+    dev.preferredBufferSize = gSimPreferredBuffer.load(std::memory_order_acquire);
     dev.supportedSampleRates = {44100.0, 48000.0, 88200.0, 96000.0};
     dev.isDefault = true;
     return {dev};
 }
 
+void LoopbackSimBackend::triggerSimulatedResetRequest(BufferSize newPreferredBufferSize, SampleRate newSampleRate) noexcept {
+    if (newPreferredBufferSize >= 16) {
+        gSimPreferredBuffer.store(newPreferredBufferSize, std::memory_order_release);
+    }
+    if (newSampleRate > 0.0) {
+        gSimPreferredSr.store(newSampleRate, std::memory_order_release);
+    }
+    resetRequested_.store(true, std::memory_order_release);
+}
+
 bool LoopbackSimBackend::open(const AudioStreamConfig& config, AudioCallback callback) {
     close();
-    if (!callback || config.bufferSize == 0 || config.sampleRate <= 0.0) {
+    resetRequested_.store(false, std::memory_order_release);
+    const BufferSize effBuf = config.bufferSize > 0 ? config.bufferSize : gSimPreferredBuffer.load(std::memory_order_acquire);
+    const SampleRate overSr = gSimPreferredSr.exchange(0.0, std::memory_order_acq_rel);
+    const SampleRate effSr = overSr > 0.0 ? overSr : config.sampleRate;
+    if (!callback || effBuf == 0 || effSr <= 0.0) {
         return false;
     }
 
     config_ = config;
+    config_.bufferSize = effBuf;
+    config_.sampleRate = effSr;
     callback_ = std::move(callback);
 
     const ChannelCount inCh = std::max<ChannelCount>(1, config_.inputChannels);
@@ -44,10 +66,6 @@ bool LoopbackSimBackend::open(const AudioStreamConfig& config, AudioCallback cal
     inputBuf_.clear(config_.bufferSize);
     outputBuf_.clear(config_.bufferSize);
 
-    // Total round-trip hardware+buffer delay seen by an impulse sent on output and read on input:
-    // Because output of block N is fed into input starting at block N+1 (1 block = bufferSize),
-    // we add (simDriverInSamples_ + simDriverOutSamples_) via delay line so total measured latency
-    // equals (simDriverInSamples_ + simDriverOutSamples_ + bufferSize).
     const ChannelCount loopCh = std::min(inCh, outCh);
     const uint32_t extraDelay = simDriverInSamples_ + simDriverOutSamples_;
     loopbackDelay_.prepare(loopCh, extraDelay + config_.bufferSize);

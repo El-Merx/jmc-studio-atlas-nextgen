@@ -22,15 +22,18 @@ inline float linearToDb(float lin) noexcept {
 // 1. ParametricEqProcessor
 // ============================================================================
 ParametricEqProcessor::ParametricEqProcessor() {
-    bands_[0] = BandParams{BandType::LowShelf, 100.0f, 0.0f, 0.707f, true};
-    bands_[1] = BandParams{BandType::Peak, 400.0f, 0.0f, 1.0f, true};
-    bands_[2] = BandParams{BandType::Peak, 2500.0f, 0.0f, 1.0f, true};
-    bands_[3] = BandParams{BandType::HighShelf, 8000.0f, 0.0f, 0.707f, true};
+    setBand(0, BandParams{BandType::LowShelf, 100.0f, 0.0f, 0.707f, true});
+    setBand(1, BandParams{BandType::Peak, 400.0f, 0.0f, 1.0f, true});
+    setBand(2, BandParams{BandType::Peak, 2500.0f, 0.0f, 1.0f, true});
+    setBand(3, BandParams{BandType::HighShelf, 8000.0f, 0.0f, 0.707f, true});
 }
 
 void ParametricEqProcessor::prepare(SampleRate sampleRate, BufferSize, ChannelCount) {
-    sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
-    for (size_t b = 0; b < 4; ++b) updateCoeffs(b);
+    sampleRate_.store(sampleRate > 0.0 ? sampleRate : 48000.0, std::memory_order_release);
+    for (size_t b = 0; b < 4; ++b) {
+        coeffsDirty_[b].store(false, std::memory_order_release);
+        updateCoeffsRT(b);
+    }
     reset();
 }
 
@@ -43,12 +46,23 @@ void ParametricEqProcessor::reset() noexcept {
 
 void ParametricEqProcessor::setBand(size_t index, const BandParams& params) noexcept {
     if (index >= 4) return;
-    bands_[index] = params;
-    updateCoeffs(index);
+    bands_[index].type.store(static_cast<int>(params.type), std::memory_order_relaxed);
+    bands_[index].freqHz.store(params.freqHz, std::memory_order_relaxed);
+    bands_[index].gainDb.store(params.gainDb, std::memory_order_relaxed);
+    bands_[index].q.store(params.q, std::memory_order_relaxed);
+    bands_[index].enabled.store(params.enabled, std::memory_order_relaxed);
+    coeffsDirty_[index].store(true, std::memory_order_release);
 }
 
 ParametricEqProcessor::BandParams ParametricEqProcessor::band(size_t index) const noexcept {
-    return index < 4 ? bands_[index] : BandParams{};
+    if (index >= 4) return BandParams{};
+    BandParams p;
+    p.type = static_cast<BandType>(bands_[index].type.load(std::memory_order_acquire));
+    p.freqHz = bands_[index].freqHz.load(std::memory_order_acquire);
+    p.gainDb = bands_[index].gainDb.load(std::memory_order_acquire);
+    p.q = bands_[index].q.load(std::memory_order_acquire);
+    p.enabled = bands_[index].enabled.load(std::memory_order_acquire);
+    return p;
 }
 
 void ParametricEqProcessor::applyPreset(const std::string& presetName) noexcept {
@@ -64,33 +78,36 @@ void ParametricEqProcessor::applyPreset(const std::string& presetName) noexcept 
         setBand(3, {BandType::HighShelf, 7000.0f, -2.0f, 0.707f, true});
     } else {
         for (size_t i = 0; i < 4; ++i) {
-            bands_[i].gainDb = 0.0f;
-            updateCoeffs(i);
+            bands_[i].gainDb.store(0.0f, std::memory_order_relaxed);
+            coeffsDirty_[i].store(true, std::memory_order_release);
         }
     }
 }
 
-void ParametricEqProcessor::updateCoeffs(size_t bandIdx) noexcept {
+void ParametricEqProcessor::updateCoeffsRT(size_t bandIdx) noexcept {
     const auto& p = bands_[bandIdx];
     auto& f = filters_[bandIdx];
-    const double sr = sampleRate_ > 0.0 ? sampleRate_ : 48000.0;
-    const double freq = std::clamp(static_cast<double>(p.freqHz), 20.0, sr * 0.45);
-    const double q = std::clamp(static_cast<double>(p.q), 0.1, 18.0);
-    const double A = std::pow(10.0, static_cast<double>(p.gainDb) / 40.0);
+    f.enabled = p.enabled.load(std::memory_order_relaxed);
+    const auto btype = static_cast<BandType>(p.type.load(std::memory_order_relaxed));
+    const double sr = std::max(1.0, sampleRate_.load(std::memory_order_relaxed));
+    const double freq = std::clamp(static_cast<double>(p.freqHz.load(std::memory_order_relaxed)), 20.0, sr * 0.45);
+    const double q = std::clamp(static_cast<double>(p.q.load(std::memory_order_relaxed)), 0.1, 18.0);
+    const double gainDb = static_cast<double>(p.gainDb.load(std::memory_order_relaxed));
+    const double A = std::pow(10.0, gainDb / 40.0);
     const double w0 = 2.0 * kPi * freq / sr;
     const double cosw = std::cos(w0);
     const double sinw = std::sin(w0);
     const double alpha = sinw / (2.0 * q);
 
     double b0 = 1.0, b1 = 0.0, b2 = 0.0, a0 = 1.0, a1 = 0.0, a2 = 0.0;
-    if (p.type == BandType::Peak) {
+    if (btype == BandType::Peak) {
         b0 = 1.0 + alpha * A;
         b1 = -2.0 * cosw;
         b2 = 1.0 - alpha * A;
         a0 = 1.0 + alpha / A;
         a1 = -2.0 * cosw;
         a2 = 1.0 - alpha / A;
-    } else if (p.type == BandType::LowShelf) {
+    } else if (btype == BandType::LowShelf) {
         const double twoSqrtAAlpha = 2.0 * std::sqrt(A) * alpha;
         b0 = A * ((A + 1.0) - (A - 1.0) * cosw + twoSqrtAAlpha);
         b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cosw);
@@ -120,10 +137,10 @@ bool ParametricEqProcessor::setParameterNormalized(uint32_t paramId, double valu
     const size_t b = paramId / 3;
     const uint32_t sub = paramId % 3;
     const double v = std::clamp(value, 0.0, 1.0);
-    if (sub == 0) bands_[b].freqHz = static_cast<float>(20.0 * std::pow(1000.0, v));
-    else if (sub == 1) bands_[b].gainDb = static_cast<float>(-18.0 + 36.0 * v);
-    else bands_[b].q = static_cast<float>(0.2 + 9.8 * v);
-    updateCoeffs(b);
+    if (sub == 0) bands_[b].freqHz.store(static_cast<float>(20.0 * std::pow(1000.0, v)), std::memory_order_relaxed);
+    else if (sub == 1) bands_[b].gainDb.store(static_cast<float>(-18.0 + 36.0 * v), std::memory_order_relaxed);
+    else bands_[b].q.store(static_cast<float>(0.2 + 9.8 * v), std::memory_order_relaxed);
+    coeffsDirty_[b].store(true, std::memory_order_release);
     return true;
 }
 
@@ -131,16 +148,22 @@ double ParametricEqProcessor::getParameterNormalized(uint32_t paramId) const noe
     if (paramId >= 12) return 0.0;
     const size_t b = paramId / 3;
     const uint32_t sub = paramId % 3;
-    if (sub == 0) return std::log(std::max(20.0, static_cast<double>(bands_[b].freqHz)) / 20.0) / std::log(1000.0);
-    if (sub == 1) return (static_cast<double>(bands_[b].gainDb) + 18.0) / 36.0;
-    return (static_cast<double>(bands_[b].q) - 0.2) / 9.8;
+    if (sub == 0) return std::log(std::max(20.0, static_cast<double>(bands_[b].freqHz.load(std::memory_order_acquire))) / 20.0) / std::log(1000.0);
+    if (sub == 1) return (static_cast<double>(bands_[b].gainDb.load(std::memory_order_acquire)) + 18.0) / 36.0;
+    return (static_cast<double>(bands_[b].q.load(std::memory_order_acquire)) - 0.2) / 9.8;
 }
 
 void ParametricEqProcessor::process(AudioBuffer& buffer, BufferSize numFrames) noexcept {
     if (isBypassed() || numFrames == 0) return;
     const ChannelCount chCount = std::min<ChannelCount>(2, buffer.channels());
     for (size_t b = 0; b < 4; ++b) {
-        if (!bands_[b].enabled || std::fabs(bands_[b].gainDb) < 1e-4f) continue;
+        if (coeffsDirty_[b].exchange(false, std::memory_order_acq_rel)) {
+            updateCoeffsRT(b);
+        }
+        if (!filters_[b].enabled ||
+            std::fabs(bands_[b].gainDb.load(std::memory_order_relaxed)) < 1e-4f) {
+            continue;
+        }
         auto& f = filters_[b];
         for (ChannelCount c = 0; c < chCount; ++c) {
             float* data = buffer.channelData(c);
@@ -332,8 +355,9 @@ void NoiseGateProcessor::process(AudioBuffer& buffer, BufferSize numFrames) noex
 DeEsserProcessor::DeEsserProcessor() = default;
 
 void DeEsserProcessor::prepare(SampleRate sampleRate, BufferSize, ChannelCount) {
-    sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
-    updateSidechainFilter();
+    sampleRate_.store(sampleRate > 0.0 ? sampleRate : 48000.0, std::memory_order_release);
+    coeffDirty_.store(false, std::memory_order_release);
+    updateSidechainFilterRT();
     reset();
 }
 
@@ -344,10 +368,10 @@ void DeEsserProcessor::reset() noexcept {
 }
 
 void DeEsserProcessor::setParameters(float freqHz, float thresholdDb, float maxReductionDb) noexcept {
-    freqHz_.store(std::clamp(freqHz, 3000.0f, 12000.0f), std::memory_order_release);
+    freqHz_.store(std::clamp(freqHz, 3000.0f, 12000.0f), std::memory_order_relaxed);
     thresholdDb_.store(std::clamp(thresholdDb, -50.0f, 0.0f), std::memory_order_release);
     maxReductionDb_.store(std::clamp(maxReductionDb, 0.0f, 24.0f), std::memory_order_release);
-    updateSidechainFilter();
+    coeffDirty_.store(true, std::memory_order_release);
 }
 
 void DeEsserProcessor::applyPreset(const std::string& presetName) noexcept {
@@ -355,9 +379,9 @@ void DeEsserProcessor::applyPreset(const std::string& presetName) noexcept {
     else if (presetName == "Female Vocal") setParameters(7200.0f, -22.0f, 10.0f);
 }
 
-void DeEsserProcessor::updateSidechainFilter() noexcept {
-    const double sr = sampleRate_ > 0.0 ? sampleRate_ : 48000.0;
-    const double f = std::clamp(static_cast<double>(freqHz_.load(std::memory_order_acquire)), 3000.0, sr * 0.45);
+void DeEsserProcessor::updateSidechainFilterRT() noexcept {
+    const double sr = std::max(1.0, sampleRate_.load(std::memory_order_relaxed));
+    const double f = std::clamp(static_cast<double>(freqHz_.load(std::memory_order_relaxed)), 3000.0, sr * 0.45);
     const double w0 = 2.0 * kPi * f / sr;
     const double alpha = std::sin(w0) / (2.0 * 2.0); // Q = 2.0 bandpass
     const double a0 = 1.0 + alpha;
@@ -370,7 +394,11 @@ void DeEsserProcessor::updateSidechainFilter() noexcept {
 
 bool DeEsserProcessor::setParameterNormalized(uint32_t paramId, double value) noexcept {
     const float v = static_cast<float>(std::clamp(value, 0.0, 1.0));
-    if (paramId == 0) { freqHz_.store(3000.0f + 9000.0f * v, std::memory_order_release); updateSidechainFilter(); return true; }
+    if (paramId == 0) {
+        freqHz_.store(3000.0f + 9000.0f * v, std::memory_order_relaxed);
+        coeffDirty_.store(true, std::memory_order_release);
+        return true;
+    }
     if (paramId == 1) { thresholdDb_.store(-50.0f + 50.0f * v, std::memory_order_release); return true; }
     if (paramId == 2) { maxReductionDb_.store(24.0f * v, std::memory_order_release); return true; }
     return false;
@@ -385,11 +413,15 @@ double DeEsserProcessor::getParameterNormalized(uint32_t paramId) const noexcept
 
 void DeEsserProcessor::process(AudioBuffer& buffer, BufferSize numFrames) noexcept {
     if (isBypassed() || numFrames == 0 || buffer.channels() == 0) return;
+    if (coeffDirty_.exchange(false, std::memory_order_acq_rel)) {
+        updateSidechainFilterRT();
+    }
 
+    const double sr = std::max(1.0, sampleRate_.load(std::memory_order_relaxed));
     const float threshLin = dbToLinear(thresholdDb_.load(std::memory_order_acquire));
     const float maxRedDb = maxReductionDb_.load(std::memory_order_acquire);
-    const float att = std::exp(-1.0f / static_cast<float>(sampleRate_ * 0.002));
-    const float rel = std::exp(-1.0f / static_cast<float>(sampleRate_ * 0.040));
+    const float att = std::exp(-1.0f / static_cast<float>(sr * 0.002));
+    const float rel = std::exp(-1.0f / static_cast<float>(sr * 0.040));
 
     float* l = buffer.channelData(0);
     float* r = buffer.channels() > 1 ? buffer.channelData(1) : nullptr;

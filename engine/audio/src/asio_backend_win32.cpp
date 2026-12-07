@@ -80,12 +80,66 @@ inline void write24LE(uint8_t* p, int32_t v) noexcept {
     p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
 }
 
+inline int32_t signExtendRightAligned(int32_t v, int bits) noexcept {
+    const int shift = 32 - bits;
+    return (v << shift) >> shift;
+}
+
+inline int16_t bswap16(uint16_t x) noexcept {
+    return static_cast<int16_t>((x >> 8) | (x << 8));
+}
+
+inline int32_t bswap32(uint32_t x) noexcept {
+    return static_cast<int32_t>(((x & 0xFF000000u) >> 24) |
+                                ((x & 0x00FF0000u) >> 8) |
+                                ((x & 0x0000FF00u) << 8) |
+                                ((x & 0x000000FFu) << 24));
+}
+
+inline int32_t read24BE(const uint8_t* p) noexcept {
+    int32_t v = (static_cast<int32_t>(p[0]) << 16) |
+                (static_cast<int32_t>(p[1]) << 8) |
+                static_cast<int32_t>(p[2]);
+    if (v & 0x00800000) v |= ~0x00FFFFFF;
+    return v;
+}
+
+inline void write24BE(uint8_t* p, int32_t v) noexcept {
+    p[0] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[2] = static_cast<uint8_t>(v & 0xFF);
+}
+
 inline void convertAsioToFloat(const void* src, float* dst, BufferSize n, ASIOSampleType type) noexcept {
     switch (type) {
         case ASIOSTInt32LSB: {
             const auto* s = static_cast<const int32_t*>(src);
             constexpr float kScale = 1.0f / 2147483648.0f;
             for (BufferSize i = 0; i < n; ++i) dst[i] = static_cast<float>(s[i]) * kScale;
+            break;
+        }
+        case ASIOSTInt32LSB24: {
+            const auto* s = static_cast<const int32_t*>(src);
+            constexpr float kScale = 1.0f / 8388608.0f;
+            for (BufferSize i = 0; i < n; ++i) dst[i] = static_cast<float>(signExtendRightAligned(s[i], 24)) * kScale;
+            break;
+        }
+        case ASIOSTInt32LSB20: {
+            const auto* s = static_cast<const int32_t*>(src);
+            constexpr float kScale = 1.0f / 524288.0f;
+            for (BufferSize i = 0; i < n; ++i) dst[i] = static_cast<float>(signExtendRightAligned(s[i], 20)) * kScale;
+            break;
+        }
+        case ASIOSTInt32LSB18: {
+            const auto* s = static_cast<const int32_t*>(src);
+            constexpr float kScale = 1.0f / 131072.0f;
+            for (BufferSize i = 0; i < n; ++i) dst[i] = static_cast<float>(signExtendRightAligned(s[i], 18)) * kScale;
+            break;
+        }
+        case ASIOSTInt32LSB16: {
+            const auto* s = static_cast<const int32_t*>(src);
+            constexpr float kScale = 1.0f / 32768.0f;
+            for (BufferSize i = 0; i < n; ++i) dst[i] = static_cast<float>(signExtendRightAligned(s[i], 16)) * kScale;
             break;
         }
         case ASIOSTInt24LSB: {
@@ -100,8 +154,36 @@ inline void convertAsioToFloat(const void* src, float* dst, BufferSize n, ASIOSa
             for (BufferSize i = 0; i < n; ++i) dst[i] = static_cast<float>(s[i]) * kScale;
             break;
         }
+        case ASIOSTInt32MSB: {
+            const auto* s = static_cast<const uint32_t*>(src);
+            constexpr float kScale = 1.0f / 2147483648.0f;
+            for (BufferSize i = 0; i < n; ++i) dst[i] = static_cast<float>(bswap32(s[i])) * kScale;
+            break;
+        }
+        case ASIOSTInt24MSB: {
+            const auto* s = static_cast<const uint8_t*>(src);
+            constexpr float kScale = 1.0f / 8388608.0f;
+            for (BufferSize i = 0; i < n; ++i) dst[i] = static_cast<float>(read24BE(s + i * 3)) * kScale;
+            break;
+        }
+        case ASIOSTInt16MSB: {
+            const auto* s = static_cast<const uint16_t*>(src);
+            constexpr float kScale = 1.0f / 32768.0f;
+            for (BufferSize i = 0; i < n; ++i) dst[i] = static_cast<float>(bswap16(s[i])) * kScale;
+            break;
+        }
         case ASIOSTFloat32LSB: {
             std::memcpy(dst, src, n * sizeof(float));
+            break;
+        }
+        case ASIOSTFloat32MSB: {
+            const auto* s = static_cast<const uint32_t*>(src);
+            for (BufferSize i = 0; i < n; ++i) {
+                const uint32_t sw = static_cast<uint32_t>(bswap32(s[i]));
+                float f = 0.0f;
+                std::memcpy(&f, &sw, sizeof(float));
+                dst[i] = f;
+            }
             break;
         }
         case ASIOSTFloat64LSB: {
@@ -125,6 +207,38 @@ inline void convertFloatToAsio(const float* src, void* dst, BufferSize n, ASIOSa
             }
             break;
         }
+        case ASIOSTInt32LSB24: {
+            auto* d = static_cast<int32_t*>(dst);
+            for (BufferSize i = 0; i < n; ++i) {
+                const float c = std::clamp(src[i], -1.0f, 1.0f);
+                d[i] = static_cast<int32_t>(static_cast<double>(c) * 8388607.0);
+            }
+            break;
+        }
+        case ASIOSTInt32LSB20: {
+            auto* d = static_cast<int32_t*>(dst);
+            for (BufferSize i = 0; i < n; ++i) {
+                const float c = std::clamp(src[i], -1.0f, 1.0f);
+                d[i] = static_cast<int32_t>(static_cast<double>(c) * 524287.0);
+            }
+            break;
+        }
+        case ASIOSTInt32LSB18: {
+            auto* d = static_cast<int32_t*>(dst);
+            for (BufferSize i = 0; i < n; ++i) {
+                const float c = std::clamp(src[i], -1.0f, 1.0f);
+                d[i] = static_cast<int32_t>(static_cast<double>(c) * 131071.0);
+            }
+            break;
+        }
+        case ASIOSTInt32LSB16: {
+            auto* d = static_cast<int32_t*>(dst);
+            for (BufferSize i = 0; i < n; ++i) {
+                const float c = std::clamp(src[i], -1.0f, 1.0f);
+                d[i] = static_cast<int32_t>(c * 32767.0f);
+            }
+            break;
+        }
         case ASIOSTInt24LSB: {
             auto* d = static_cast<uint8_t*>(dst);
             for (BufferSize i = 0; i < n; ++i) {
@@ -142,8 +256,44 @@ inline void convertFloatToAsio(const float* src, void* dst, BufferSize n, ASIOSa
             }
             break;
         }
+        case ASIOSTInt32MSB: {
+            auto* d = static_cast<uint32_t*>(dst);
+            for (BufferSize i = 0; i < n; ++i) {
+                const float c = std::clamp(src[i], -1.0f, 1.0f);
+                const auto v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<double>(c) * 2147483647.0));
+                d[i] = static_cast<uint32_t>(bswap32(v));
+            }
+            break;
+        }
+        case ASIOSTInt24MSB: {
+            auto* d = static_cast<uint8_t*>(dst);
+            for (BufferSize i = 0; i < n; ++i) {
+                const float c = std::clamp(src[i], -1.0f, 1.0f);
+                const int32_t v = static_cast<int32_t>(static_cast<double>(c) * 8388607.0);
+                write24BE(d + i * 3, v);
+            }
+            break;
+        }
+        case ASIOSTInt16MSB: {
+            auto* d = static_cast<uint16_t*>(dst);
+            for (BufferSize i = 0; i < n; ++i) {
+                const float c = std::clamp(src[i], -1.0f, 1.0f);
+                const auto v = static_cast<uint16_t>(static_cast<int16_t>(c * 32767.0f));
+                d[i] = static_cast<uint16_t>(bswap16(v));
+            }
+            break;
+        }
         case ASIOSTFloat32LSB: {
             std::memcpy(dst, src, n * sizeof(float));
+            break;
+        }
+        case ASIOSTFloat32MSB: {
+            auto* d = static_cast<uint32_t*>(dst);
+            for (BufferSize i = 0; i < n; ++i) {
+                uint32_t raw = 0;
+                std::memcpy(&raw, &src[i], sizeof(float));
+                d[i] = static_cast<uint32_t>(bswap32(raw));
+            }
             break;
         }
         case ASIOSTFloat64LSB: {
@@ -173,6 +323,8 @@ struct AsioBackend::Impl {
 
 #ifdef _WIN32
     IASIO* driver{nullptr};
+    std::string activeClsidStr;
+    AudioDeviceInfo activeDeviceInfo{};
     bool comInitialized{false};
     bool buffersCreated{false};
     bool useOutputReady{false};
@@ -188,8 +340,6 @@ struct AsioBackend::Impl {
             return;
         }
 #ifdef _WIN32
-        // Register third-party ASIO driver thread once with Windows MMCSS "Pro Audio"
-        // to reduce OS scheduler / DPC preemption spikes (~3.2 ms observed in physical tests).
         thread_local bool mmcssRegistered = false;
         if (!mmcssRegistered) {
             DWORD taskIdx = 0;
@@ -199,18 +349,14 @@ struct AsioBackend::Impl {
 #endif
         const BufferSize n = config.bufferSize;
 
-        // 1) Convert hardware input buffers -> planar float
         for (size_t i = 0; i < activeInputCount; ++i) {
             void* hwBuf = asioBuffers[i].buffers[doubleBufferIndex];
             convertAsioToFloat(hwBuf, inputBuf.channelData(static_cast<ChannelCount>(i)), n, inputSampleTypes[i]);
         }
 
         outputBuf.clear(n);
-
-        // 2) Invoke strictly RT-safe user audio callback
         callback(inputBuf, outputBuf, n);
 
-        // 3) Convert planar float -> hardware output buffers
         for (size_t i = 0; i < activeOutputCount; ++i) {
             void* hwBuf = asioBuffers[activeInputCount + i].buffers[doubleBufferIndex];
             const ChannelCount srcCh = static_cast<ChannelCount>(i < outputBuf.channels() ? i : 0);
@@ -236,6 +382,7 @@ struct AsioBackend::Impl {
     static void staticSampleRateDidChange(ASIOSampleRate sRate) {
         if (g_activeAsioInstance) {
             g_activeAsioInstance->actualSampleRate_ = sRate;
+            g_activeAsioInstance->resetRequested_.store(true, std::memory_order_release);
         }
     }
 
@@ -251,14 +398,22 @@ struct AsioBackend::Impl {
             case kAsioEngineVersion:
                 return 2;
             case kAsioResetRequest:
+            case kAsioBufferSizeChange:
                 if (g_activeAsioInstance) {
                     g_activeAsioInstance->resetRequested_.store(true, std::memory_order_release);
                 }
                 return 1;
-            case kAsioResyncRequest:
             case kAsioLatenciesChanged:
+                if (g_activeAsioInstance && g_activeAsioInstance->impl_ && g_activeAsioInstance->impl_->driver) {
+                    long inLat = 0, outLat = 0;
+                    if (g_activeAsioInstance->impl_->driver->getLatencies(&inLat, &outLat) == ASE_OK) {
+                        g_activeAsioInstance->impl_->driverInSamples = static_cast<uint32_t>(std::max<long>(0, inLat));
+                        g_activeAsioInstance->impl_->driverOutSamples = static_cast<uint32_t>(std::max<long>(0, outLat));
+                    }
+                }
+                return 1;
+            case kAsioResyncRequest:
             case kAsioSupportsTimeInfo:
-            case kAsioBufferSizeChange:
                 return 1;
             default:
                 return 0;
@@ -301,13 +456,22 @@ std::vector<AudioDeviceInfo> AsioBackend::enumerateDevices() {
 
     const auto drivers = enumerateRegistryAsioDrivers();
     for (size_t i = 0; i < drivers.size(); ++i) {
+        // LOW-03: Never instantiate/init an ASIO COM driver that is already streaming in g_activeAsioInstance!
+        if (g_activeAsioInstance && g_activeAsioInstance->impl_ &&
+            g_activeAsioInstance->impl_->driver != nullptr &&
+            g_activeAsioInstance->impl_->activeClsidStr == drivers[i].clsidStr) {
+            AudioDeviceInfo cached = g_activeAsioInstance->impl_->activeDeviceInfo;
+            cached.isDefault = (i == 0);
+            result.push_back(std::move(cached));
+            continue;
+        }
+
         AudioDeviceInfo info;
         info.id = drivers[i].clsidStr;
         info.name = drivers[i].name;
         info.backend = BackendType::ASIO;
         info.isDefault = (i == 0);
 
-        // Probe driver briefly to read real channel counts, channel names, and buffer sizes
         IASIO* drv = nullptr;
         if (SUCCEEDED(CoCreateInstance(drivers[i].clsid, nullptr, CLSCTX_INPROC_SERVER,
                                        drivers[i].clsid, reinterpret_cast<void**>(&drv))) &&
@@ -382,7 +546,6 @@ bool AsioBackend::open(const AudioStreamConfig& config, AudioCallback callback) 
         return false;
     }
 
-    // Match by CLSID, exact/substring name, or default to first driver
     const RegisteredAsioDriver* selected = &drivers[0];
     if (!config.deviceId.empty()) {
         for (const auto& d : drivers) {
@@ -411,7 +574,6 @@ bool AsioBackend::open(const AudioStreamConfig& config, AudioCallback callback) 
         return false;
     }
 
-    // Configure sample rate if supported
     if (config.sampleRate > 0.0 && impl_->driver->canSampleRate(config.sampleRate) == ASE_OK) {
         impl_->driver->setSampleRate(config.sampleRate);
     }
@@ -429,13 +591,28 @@ bool AsioBackend::open(const AudioStreamConfig& config, AudioCallback callback) 
         return false;
     }
 
-    long minB = 64, maxB = 2048, prefB = 128, gran = 0;
+    long minB = 64, maxB = 2048, prefB = 256, gran = 0;
     impl_->driver->getBufferSize(&minB, &maxB, &prefB, &gran);
     long chosenBuffer = prefB;
-    if (config.bufferSize >= static_cast<BufferSize>(minB) && config.bufferSize <= static_cast<BufferSize>(maxB)) {
+    if (config.bufferSize > 0 &&
+        config.bufferSize >= static_cast<BufferSize>(minB) &&
+        config.bufferSize <= static_cast<BufferSize>(maxB)) {
         chosenBuffer = static_cast<long>(config.bufferSize);
     }
     actualBufferSize_ = static_cast<BufferSize>(chosenBuffer);
+
+    // Cache active device descriptor for safe enumerateDevices() while active (LOW-03)
+    impl_->activeClsidStr = selected->clsidStr;
+    impl_->activeDeviceInfo = AudioDeviceInfo{};
+    impl_->activeDeviceInfo.id = selected->clsidStr;
+    impl_->activeDeviceInfo.name = selected->name;
+    impl_->activeDeviceInfo.backend = BackendType::ASIO;
+    impl_->activeDeviceInfo.maxInputChannels = static_cast<ChannelCount>(std::max<long>(0, maxIn));
+    impl_->activeDeviceInfo.maxOutputChannels = static_cast<ChannelCount>(std::max<long>(0, maxOut));
+    impl_->activeDeviceInfo.minBufferSize = static_cast<BufferSize>(std::max<long>(16, minB));
+    impl_->activeDeviceInfo.maxBufferSize = static_cast<BufferSize>(std::max<long>(minB, maxB));
+    impl_->activeDeviceInfo.preferredBufferSize = static_cast<BufferSize>(std::max<long>(16, prefB));
+    impl_->activeDeviceInfo.supportedSampleRates = {actualSampleRate_};
 
     // Build independent physical input/output channel selection
     std::vector<ChannelCount> inChList = config.selectedInputChannels;

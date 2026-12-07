@@ -7,8 +7,8 @@ Forbidden: any legacy ATLAS engine reference. Single final installer `JMCStudioA
 
 ## Findings status (✔ fixed+tested, ◐ partial, ✘ pending)
 CRIT: 01✔ 02✔ 03✔ 04✔(UI slot cam combo in Phase 5) 05◐ 06✔ 07✔(host+scanner done; UI Vst3EditorDialog/VSTi btn in Phase 5) 08✔(in-process libav MP4, tail preserved, test PASS; Windows HW encoders unverified) 09✘ 10✔
-HIGH: 01✔(D3D11 HLSL + tiled CPU; Qt GPU viewport in Phase 5) 02✘ 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample; UI import button pending) 06✘ 07✘ 08✔(streaming WAV + realtime bounce flag) 09✘ 10✘
-MED: 01✔ 02✔ 03✔(engine+persist done; UI sliders in Phase 5) 04✘ 05◐(proxiesDir done; async UI workers in Phase 5) 06◐   LOW: 01◐ 02✔ 03✘ 04✘
+HIGH: 01✔(D3D11 HLSL + tiled CPU; Qt GPU viewport in Phase 5) 02✔(Win32 Exclusive+PCM16/24+AUTOCONVERTPCM; physical Win test pending) 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample; UI import button pending) 06◐(ASIO/WASAPI formats+reset flags done; controller reopen poll next) 07✘ 08✔(streaming WAV + realtime bounce flag) 09✘ 10✘
+MED: 01✔ 02✔ 03✔(engine+persist done; UI sliders in Phase 5) 04✘ 05◐(proxiesDir done; async UI workers in Phase 5) 06◐   LOW: 01◐ 02✔ 03✔ 04✘
 
 ## Phases
 Phase 0 (safety/paths/hygiene): in progress. Phase 1..6: pending (see roadmap in prior plan: audio engine, VST3, video/AV record, persistence/export, CANVAS UI, E2E+installer).
@@ -54,3 +54,12 @@ CRIT-07 (Phase 2 VST3 commercial host & scanner):
 - `AtlasRefPlugins.vst3`: added dual-component `AtlasRefDualMasteringPro` + `IMidiMapping` on `AtlasRefSynth` + `gModuleInitialized` enforcement.
 - `test_vst3_host_and_scanner` & `test_rt_zero_alloc` PASS (0 RT allocations, maxDiff=0).
 Next exact action: Batch 8 — HIGH-02 WASAPI Exclusive/Shared, HIGH-06/LOW-03 ASIO reset/formats/safe enum, HIGH-07 physical output pair routing 1..12, physical MIDI input backend, MED-02 atomic biquads, MED-04 shared TempoMap/SMF, CRIT-05 RT mutation safety.
+
+## Update (batch 8a + CI native FFmpeg fix)
+- `.github/workflows/ci.yml`: Ubuntu installs `libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev pkg-config ninja-build`; Windows downloads pinned `ffmpeg-n8.1.4-4-g49be4137df-win64-lgpl-shared-8.1.zip` with SHA-256 verification and sets `ATLAS_FFMPEG_DIR`; intermediate `Setup.exe` generation disabled on normal pushes (gated behind `workflow_dispatch` `build_installer=true`).
+- `HIGH-02`: `wasapi_backend_win32.cpp` rewritten with Exclusive `IsFormatSupported` negotiation + `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` recovery, PCM16/24/24in32/32 converters, Shared `AUTOCONVERTPCM` sample-rate matching, flow validation, and `AUDCLNT_E_DEVICE_INVALIDATED` reset signaling.
+- `HIGH-06`/`LOW-03`: `asio_backend_win32.cpp` adds `ASIOSTInt32LSB16/18/20/24` + MSB converters, `kAsioBufferSizeChange`/`sampleRateDidChange` reset flags, and safe cached `enumerateDevices()` while streaming.
+- `MED-02`: `ParametricEqProcessor` and `DeEsserProcessor` use atomic parameters + RT `coeffsDirty_` biquad recomputation (zero data race).
+- `HIGH-03`: `atlas-stage1-diag` keeps monitoring active during count-in and calls `startCountIn` after `metronome.prepare(actualSr)`.
+- Local CTest (Linux ASan+UBSan): **30/30 PASS (0 warnings)**.
+Next exact action: Push to trigger Linux+Windows CI verification; then implement Batch 8b (HIGH-07 output pair routing 1..12, HIGH-06 controller reset recovery, MED-04 shared TempoMap, physical MIDI input backend, CRIT-05 thread-safe mutations + TSan test).

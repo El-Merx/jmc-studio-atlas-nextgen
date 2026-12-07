@@ -40,16 +40,26 @@ public:
     [[nodiscard]] double getParameterNormalized(uint32_t paramId) const noexcept override;
 
 private:
+    struct AtomicBandParams {
+        std::atomic<int> type{static_cast<int>(BandType::Peak)};
+        std::atomic<float> freqHz{1000.0f};
+        std::atomic<float> gainDb{0.0f};
+        std::atomic<float> q{0.707f};
+        std::atomic<bool> enabled{true};
+    };
+
     struct BiquadState {
         double b0{1.0}, b1{0.0}, b2{0.0}, a1{0.0}, a2{0.0};
         double z1[2]{0.0, 0.0};
         double z2[2]{0.0, 0.0};
+        bool enabled{true};
     };
 
-    void updateCoeffs(size_t bandIdx) noexcept;
+    void updateCoeffsRT(size_t bandIdx) noexcept;
 
-    SampleRate sampleRate_{48000.0};
-    std::array<BandParams, 4> bands_{};
+    std::atomic<SampleRate> sampleRate_{48000.0};
+    std::array<AtomicBandParams, 4> bands_{};
+    std::array<std::atomic<bool>, 4> coeffsDirty_{};
     std::array<BiquadState, 4> filters_{};
 };
 
@@ -130,12 +140,13 @@ public:
     [[nodiscard]] double getParameterNormalized(uint32_t paramId) const noexcept override;
 
 private:
-    void updateSidechainFilter() noexcept;
+    void updateSidechainFilterRT() noexcept;
 
-    SampleRate sampleRate_{48000.0};
+    std::atomic<SampleRate> sampleRate_{48000.0};
     std::atomic<float> freqHz_{6500.0f};
     std::atomic<float> thresholdDb_{-22.0f};
     std::atomic<float> maxReductionDb_{10.0f};
+    std::atomic<bool> coeffDirty_{true};
     double b0_{1.0}, b1_{0.0}, b2_{0.0}, a1_{0.0}, a2_{0.0};
     double scZ1_[2]{0.0, 0.0};
     double scZ2_[2]{0.0, 0.0};

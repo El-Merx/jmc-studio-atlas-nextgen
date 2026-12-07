@@ -142,17 +142,18 @@ add_library(atlas_video STATIC
     engine/video/src/video_file_decoder.cpp
     engine/video/src/unified_exporter.cpp
     engine/video/src/av_mp4_writer.cpp
+    engine/video/src/persistent_video_decoder.cpp
 )
 find_package(PkgConfig QUIET)
 if (PkgConfig_FOUND AND NOT WIN32)
-    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale)
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
     target_link_libraries(atlas_video PUBLIC PkgConfig::FFMPEG)
 elseif (WIN32)
     # BtbN FFmpeg LGPL *shared* package (include/ + lib/*.lib + bin/*.dll)
     set(ATLAS_FFMPEG_DIR "$ENV{ATLAS_FFMPEG_DIR}" CACHE PATH "FFmpeg LGPL shared root")
     target_include_directories(atlas_video PUBLIC "${ATLAS_FFMPEG_DIR}/include")
     target_link_directories(atlas_video PUBLIC "${ATLAS_FFMPEG_DIR}/lib")
-    target_link_libraries(atlas_video PUBLIC avformat avcodec avutil swscale)
+    target_link_libraries(atlas_video PUBLIC avformat avcodec avutil swscale swresample)
 endif()
 target_include_directories(atlas_video PUBLIC engine/video/include)
 target_link_libraries(atlas_video PUBLIC atlas_graph atlas_core atlas_dsp)
@@ -284,6 +285,7 @@ if (ATLAS_BUILD_TESTS)
 
     set(ATLAS_TEST_TARGETS
         test_spsc_ring_buffer
+        test_persistent_video_decoder
         test_rt_zero_alloc
         test_pdc_alignment
         test_rt_vs_offline_pcm_parity

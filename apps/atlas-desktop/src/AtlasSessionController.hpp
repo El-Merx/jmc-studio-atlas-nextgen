@@ -18,6 +18,7 @@
 #include "atlas/video/video_capture_and_gpu.hpp"
 #include "atlas/video/video_compositor.hpp"
 #include "atlas/video/video_file_decoder.hpp"
+#include "atlas/video/persistent_video_decoder.hpp"
 #include "atlas/vst3/plugin_registry.hpp"
 #include "atlas/vst3/vst3_host.hpp"
 
@@ -107,6 +108,8 @@ public:
 
     /// Renders a real preview frame from active live cameras and/or decoded real video files/proxies.
     video::VideoFrameRGBA renderVideoPreviewFrame();
+    /// Drops all persistent preview decoders (call after media/project changes).
+    void resetVideoDecoders();
     /// Exports unified master using real decoded full-resolution video frames + real AudioGraph.
     video::UnifiedExportResult exportUnifiedMaster(const video::UnifiedExportSettings& settings);
 
@@ -146,6 +149,8 @@ private:
 
     std::array<std::unique_ptr<video::LiveCameraCapture>, video::VideoCompositor::kMaxSimultaneousTakes> liveCameras_;
     std::array<video::VideoFrameRGBA, video::VideoCompositor::kMaxSimultaneousTakes> decodedSlotFrames_;
+    std::array<std::unique_ptr<video::PersistentVideoDecoder>, video::VideoCompositor::kMaxSimultaneousTakes> slotDecoders_;
+    std::array<std::string, video::VideoCompositor::kMaxSimultaneousTakes> slotDecoderPath_;
 
     std::string recordingDir_{atlas::core::paths::recordingsDir().string()};
     std::string lastError_;

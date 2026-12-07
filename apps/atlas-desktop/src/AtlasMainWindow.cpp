@@ -80,7 +80,7 @@ AtlasMainWindow::AtlasMainWindow(QWidget* parent) : QMainWindow(parent) {
 
     uiTimer_ = new QTimer(this);
     connect(uiTimer_, &QTimer::timeout, this, &AtlasMainWindow::onTelemetryTick);
-    uiTimer_->start(50); // 20 Hz smooth UI telemetry without touching RT thread
+    uiTimer_->start(33); // ~30 Hz smooth UI telemetry without touching RT thread
 }
 
 AtlasMainWindow::~AtlasMainWindow() {
@@ -1033,6 +1033,11 @@ void AtlasMainWindow::onTelemetryTick() {
         .arg(tel.dspLoadPercent(), 0, 'f', 1)
         .arg(tel.xrunCount.load())
         .arg(tel.maxCallbackUs.load()));
+
+    // Live preview follows the transport: refresh at the UI timer rate while playing/recording.
+    if (controller_.isPlaying() || controller_.isRecording()) {
+        refreshVideoPreview();
+    }
 }
 
 } // namespace atlas::ui

@@ -32,3 +32,8 @@ Next: CRIT-08 exporter (libavformat/libavcodec in-process), CRIT-02 persistent d
 
 ## Update (batch 4)
 CRIT-08/HIGH-08 done: engine/video/av_mp4_writer.* (libav C API, encoder chain nvenc>qsv>amf>mf>openh264>libx264(system only)>mpeg4, probed before use), exporter rewritten (no ffmpeg subprocess), AudioGraph::renderOfflineStreaming/renderOfflineToWavFrames. CTest 28/28 PASS (Linux). CMake: pkg-config FFmpeg on Linux, ATLAS_FFMPEG_DIR on Windows (CI yml still TODO). Next: CRIT-02 persistent decoder (libav), CRIT-01/04 capture+record, HIGH-01 GPU, CRIT-07 host, CRIT-09 UI, HIGH-02/06/07 audio backends, CI/installer.
+
+## Update (batch 5)
+CRIT-02/HIGH-01(partial)/MED-03(partial)/MED-05: `PersistentVideoDecoder` (libav, persistent contexts, async worker + 8-frame cache, seek only on jumps, D3D11VA w/ SW fallback [HW path unverified: physical], rotation) replaces ffmpeg/ffprobe subprocesses in decode/probe/proxy/audio-extract; controller uses per-slot async decoders for preview, sync decoders for export; preview refreshed at ~30 Hz during play/rec. test_persistent_video_decoder PASS (8 async, synthetic). CTest 29/29 (Linux ASan+UBSan).
+Pending: GPU viewport/compositor honoring transforms, ResourceMonitor fixes, CRIT-01/04 capture+record, CRIT-07 host, HIGH-02/06/07, CRIT-05 rest, CRIT-09 UI, installer/CI, E2E+benchmarks.
+Next exact action: CRIT-01/04 VideoTakeRecorder + per-slot camera config.

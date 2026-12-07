@@ -489,6 +489,7 @@ bool AtlasSessionController::loadProject(const std::string& path) {
     meta_ = m;
     meta_.videoClips.clear();
     videoClips_ = m.videoClips;
+    resetVideoDecoders();
     canvasAspect_ = static_cast<video::AspectRatioMode>(m.aspectMode);
     canvasLayout_ = static_cast<video::LayoutTemplate>(m.layoutTemplate);
     canvasPreview_ = static_cast<video::PreviewQuality>(m.previewQuality);
@@ -514,7 +515,7 @@ bool AtlasSessionController::importVideoClip(uint32_t slotIndex,
     }
     const video::VideoFileMetadata info = video::probeVideoFile(videoFilePath);
     if (!info.valid) {
-        if (outError) *outError = "Failed to probe video file (ensure FFprobe is available and file is valid): " + videoFilePath;
+        if (outError) *outError = "Failed to probe video file (file unreadable or unsupported): " + videoFilePath;
         return false;
     }
 
@@ -531,6 +532,7 @@ bool AtlasSessionController::importVideoClip(uint32_t slotIndex,
     vc.durationSec = info.durationSec;
     vc.sourceFps = info.fps > 0.0 ? info.fps : 30.0;
     vc.proxyPath.clear();
+    resetVideoDecoders();
 
     if (generateProxy) {
         const std::string proxyOut = (fs::path(videoFilePath).parent_path() /
@@ -582,11 +584,12 @@ void AtlasSessionController::closeAllLiveCameras() {
     }
 }
 
-video::VideoFrameRGBA AtlasSessionController::renderVideoPreviewFrame() {
-    const double nowSec = (meta_.sampleRate > 0.0)
-        ? (static_cast<double>(clock_.position()) / meta_.sampleRate)
-        : 0.0;
+void AtlasSessionController::resetVideoDecoders() {
+    for (auto& d : slotDecoders_) d.reset();
+    for (auto& p : slotDecoderPath_) p.clear();
+}
 
+video::VideoFrameRGBA AtlasSessionController::renderVideoPreviewFrame() {
     const uint32_t targetW = std::max<uint32_t>(160, videoCompositor_.outputWidth() / 2);
     const uint32_t targetH = std::max<uint32_t>(90, videoCompositor_.outputHeight() / 2);
 
@@ -601,11 +604,28 @@ video::VideoFrameRGBA AtlasSessionController::renderVideoPreviewFrame() {
             const std::string& mediaPath = !videoClips_[i].proxyPath.empty()
                 ? videoClips_[i].proxyPath
                 : videoClips_[i].sourcePath;
-            if (!mediaPath.empty()) {
-                const double clipTime = video::mapAudioClockToVideoSeconds(
-                    clock_.position(), meta_.sampleRate, videoClips_[i]);
-                hasRealFrame = video::decodeVideoFrameAt(
-                    mediaPath, std::max(0.0, clipTime), targetW, targetH, decodedSlotFrames_[i]);
+            if (mediaPath.empty()) {
+                slotDecoders_[i].reset();
+                slotDecoderPath_[i].clear();
+            } else {
+                if (!slotDecoders_[i] || slotDecoderPath_[i] != mediaPath) {
+                    auto dec = std::make_unique<video::PersistentVideoDecoder>();
+                    if (dec->open(mediaPath, targetW, targetH, true)) {
+                        dec->startAsync();
+                        slotDecoders_[i] = std::move(dec);
+                    } else {
+                        slotDecoders_[i].reset();
+                    }
+                    slotDecoderPath_[i] = mediaPath; // do not retry a failing file on every tick
+                }
+                if (slotDecoders_[i]) {
+                    slotDecoders_[i]->setOutputSize(targetW, targetH);
+                    const double clipTime = std::max(0.0, video::mapAudioClockToVideoSeconds(
+                        clock_.position(), meta_.sampleRate, videoClips_[i]));
+                    slotDecoders_[i]->requestTime(clipTime);
+                    hasRealFrame = slotDecoders_[i]->latestFrame(clipTime, decodedSlotFrames_[i]) ||
+                                   decodedSlotFrames_[i].valid();
+                }
             }
         }
         ptrs.push_back(hasRealFrame ? &decodedSlotFrames_[i] : nullptr);
@@ -613,7 +633,6 @@ video::VideoFrameRGBA AtlasSessionController::renderVideoPreviewFrame() {
 
     video::VideoFrameRGBA out;
     videoCompositor_.composeFrame(ptrs, videoClips_, out);
-    (void)nowSec;
     return out;
 }
 
@@ -621,19 +640,26 @@ video::UnifiedExportResult AtlasSessionController::exportUnifiedMaster(const vid
     const uint32_t exportSlotW = (settings.aspect == video::AspectRatioMode::Landscape_16_9) ? 960 : 540;
     const uint32_t exportSlotH = (settings.aspect == video::AspectRatioMode::Landscape_16_9) ? 540 : 960;
 
-    auto provider = [this, exportSlotW, exportSlotH](double timeSec, std::vector<const video::VideoFrameRGBA*>& outSlots) {
+    // Dedicated persistent, deterministic (synchronous) decoders: opened once per slot, strictly
+    // sequential decode during export (no per-frame process spawn, no seeks).
+    auto decoders = std::make_shared<std::vector<std::unique_ptr<video::PersistentVideoDecoder>>>();
+    decoders->resize(videoClips_.size());
+    auto exportFrames = std::make_shared<std::vector<video::VideoFrameRGBA>>(videoClips_.size());
+    auto provider = [this, exportSlotW, exportSlotH, decoders, exportFrames](double timeSec, std::vector<const video::VideoFrameRGBA*>& outSlots) {
         const SamplePos pos = static_cast<SamplePos>(timeSec * meta_.sampleRate);
-        for (size_t i = 0; i < videoClips_.size() && i < decodedSlotFrames_.size(); ++i) {
+        for (size_t i = 0; i < videoClips_.size() && i < decoders->size(); ++i) {
             bool hasRealFrame = false;
             if (!videoClips_[i].sourcePath.empty()) {
-                const double clipTime = video::mapAudioClockToVideoSeconds(pos, meta_.sampleRate, videoClips_[i]);
-                hasRealFrame = video::decodeVideoFrameAt(
-                    videoClips_[i].sourcePath, std::max(0.0, clipTime),
-                    exportSlotW, exportSlotH, decodedSlotFrames_[i]);
-            } else if (liveCameras_[i] && liveCameras_[i]->isOpen()) {
-                hasRealFrame = liveCameras_[i]->readFrame(decodedSlotFrames_[i]);
+                if (!(*decoders)[i]) {
+                    auto dec = std::make_unique<video::PersistentVideoDecoder>();
+                    if (dec->open(videoClips_[i].sourcePath, exportSlotW, exportSlotH, true)) (*decoders)[i] = std::move(dec);
+                }
+                if ((*decoders)[i]) {
+                    const double clipTime = video::mapAudioClockToVideoSeconds(pos, meta_.sampleRate, videoClips_[i]);
+                    hasRealFrame = (*decoders)[i]->decodeAt(std::max(0.0, clipTime), (*exportFrames)[i]);
+                }
             }
-            outSlots.push_back(hasRealFrame ? &decodedSlotFrames_[i] : nullptr);
+            outSlots.push_back(hasRealFrame ? &(*exportFrames)[i] : nullptr);
         }
     };
     return video::UnifiedMasterExporter::exportSession(graph_, videoClips_, provider, settings);

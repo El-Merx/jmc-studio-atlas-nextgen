@@ -30,6 +30,24 @@ void resamplePlanar(WavFileData& data, uint32_t targetRate);
 bool importAudioFileAsClip(const std::string& path, SamplePos timelineStart, uint32_t targetSampleRate,
                            graph::AudioClip& outClip);
 
+/// Streaming WAV reader (any PCM/float format) delivering interleaved float in chunks (O(chunk) RAM).
+class WavStreamReader {
+public:
+    WavStreamReader();
+    ~WavStreamReader();
+    WavStreamReader(const WavStreamReader&) = delete;
+    WavStreamReader& operator=(const WavStreamReader&) = delete;
+    bool open(const std::string& path);
+    [[nodiscard]] uint32_t sampleRate() const noexcept;
+    [[nodiscard]] uint32_t channels() const noexcept;
+    [[nodiscard]] uint64_t totalFrames() const noexcept;
+    /// Reads up to `frames` interleaved frames; returns frames actually read (0 at EOF).
+    size_t read(float* interleaved, size_t frames);
+private:
+    struct Impl;
+    Impl* impl_;
+};
+
 /// Loads a recorded take WAV into a non-destructive AudioClip, applying recording latency compensation
 /// by trimming `latencyCompSamples` from the start of the recorded audio so overdubs align sample-accurately.
 bool loadRecordedTakeAsClip(const std::string& wavPath,

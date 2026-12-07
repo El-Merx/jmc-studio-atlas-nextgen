@@ -1,3 +1,6 @@
+#include <thread>
+#include <chrono>
+#include <functional>
 #include "atlas/graph/audio_graph.hpp"
 #include "atlas/core/wav_writer.hpp"
 #include "atlas/dsp/jmc_signal_fx.hpp"
@@ -437,39 +440,38 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
     }
 }
 
-dsp::AudioBuffer AudioGraph::renderOfflineToBuffer(SamplePos startPos,
-                                                   SamplePos totalFrames,
-                                                   BufferSize blockSize,
-                                                   SamplePos maxTailFrames) {
+SamplePos AudioGraph::renderOfflineStreaming(SamplePos startPos,
+                                             SamplePos totalFrames,
+                                             BufferSize blockSize,
+                                             SamplePos maxTailFrames,
+                                             bool realTimeBounce,
+                                             const OfflineSink& sink) {
     auto guard = beginStructuralMutation();
 
     const auto prevMode = qualityMode();
     const BufferSize prevMaxBlockSize = maxBlockSize_;
     const uint32_t prevThresh = lowLatencyThreshold_.load(std::memory_order_acquire);
-    setQualityMode(ProcessingQualityMode::HighQualityMix, prevThresh);
+    // Real-time bounce keeps plugins in their live processing mode (for RT-only VST3 plugins).
+    if (!realTimeBounce) setQualityMode(ProcessingQualityMode::HighQualityMix, prevThresh);
 
     for (auto& t : tracks_) {
-        if (t.instrument) t.instrument->setProcessingMode(true);
-        for (auto& p : t.inserts) if (p) p->setProcessingMode(true);
+        if (t.instrument) t.instrument->setProcessingMode(!realTimeBounce);
+        for (auto& p : t.inserts) if (p) p->setProcessingMode(!realTimeBounce);
     }
-    for (auto& b : buses_) {
-        for (auto& p : b.inserts) if (p) p->setProcessingMode(true);
+    for (auto& bus : buses_) {
+        for (auto& p : bus.inserts) if (p) p->setProcessingMode(!realTimeBounce);
     }
-    for (auto& p : masterInserts_) if (p) p->setProcessingMode(true);
+    for (auto& p : masterInserts_) if (p) p->setProcessingMode(!realTimeBounce);
 
     prepare(sampleRate_, blockSize, maxPdcSamples_);
     reset();
 
     const SamplePos maxTotal = totalFrames + std::max<SamplePos>(0, maxTailFrames);
-    std::vector<float> outL;
-    std::vector<float> outR;
-    outL.reserve(static_cast<size_t>(maxTotal));
-    outR.reserve(static_cast<size_t>(maxTotal));
-
     dsp::AudioBuffer blockOut(2, blockSize);
     SamplePos rendered = 0;
     constexpr float kTailSilenceThreshold = 1.58489e-5f; // -96 dBFS
     uint32_t consecutiveSilentBlocks = 0;
+    const auto t0 = std::chrono::steady_clock::now();
 
     while (rendered < maxTotal) {
         const BufferSize thisBlock = static_cast<BufferSize>(
@@ -478,9 +480,14 @@ dsp::AudioBuffer AudioGraph::renderOfflineToBuffer(SamplePos startPos,
 
         const float* l = blockOut.channelData(0);
         const float* r = blockOut.channelData(1);
-        outL.insert(outL.end(), l, l + thisBlock);
-        outR.insert(outR.end(), r, r + thisBlock);
+        if (sink && !sink(l, r, thisBlock)) break;
         rendered += thisBlock;
+
+        if (realTimeBounce) {
+            // 1x wall-clock pacing for plugins that only render correctly in real time.
+            const auto due = t0 + std::chrono::duration<double>(static_cast<double>(rendered) / sampleRate_);
+            std::this_thread::sleep_until(due);
+        }
 
         // If past main region and rendering effect tail, stop once decayed below -96 dBFS
         if (rendered >= totalFrames && maxTailFrames > 0) {
@@ -488,66 +495,73 @@ dsp::AudioBuffer AudioGraph::renderOfflineToBuffer(SamplePos startPos,
             const float peak = std::max(blockOut.peakAmplitude(0, thisBlock, dummy),
                                         blockOut.peakAmplitude(1, thisBlock, dummy));
             if (peak < kTailSilenceThreshold) {
-                if (++consecutiveSilentBlocks >= 4) {
-                    break;
-                }
+                if (++consecutiveSilentBlocks >= 4) break;
             } else {
                 consecutiveSilentBlocks = 0;
             }
         }
     }
 
-    dsp::AudioBuffer fullOut(2, static_cast<BufferSize>(outL.size()));
-    std::copy(outL.begin(), outL.end(), fullOut.channelData(0));
-    std::copy(outR.begin(), outR.end(), fullOut.channelData(1));
-
     for (auto& t : tracks_) {
         if (t.instrument) t.instrument->setProcessingMode(false);
         for (auto& p : t.inserts) if (p) p->setProcessingMode(false);
     }
-    for (auto& b : buses_) {
-        for (auto& p : b.inserts) if (p) p->setProcessingMode(false);
+    for (auto& bus : buses_) {
+        for (auto& p : bus.inserts) if (p) p->setProcessingMode(false);
     }
     for (auto& p : masterInserts_) if (p) p->setProcessingMode(false);
     setQualityMode(prevMode, prevThresh);
     // CRIT-05: restore live scratch buffer sizing (offline blockSize may be smaller).
     prepare(sampleRate_, std::max(prevMaxBlockSize, blockSize), maxPdcSamples_);
     reset();
+    return rendered;
+}
 
+dsp::AudioBuffer AudioGraph::renderOfflineToBuffer(SamplePos startPos,
+                                                   SamplePos totalFrames,
+                                                   BufferSize blockSize,
+                                                   SamplePos maxTailFrames) {
+    std::vector<float> outL, outR;
+    renderOfflineStreaming(startPos, totalFrames, blockSize, maxTailFrames, false,
+                           [&](const float* l, const float* r, BufferSize n) {
+                               outL.insert(outL.end(), l, l + n);
+                               outR.insert(outR.end(), r, r + n);
+                               return true;
+                           });
+    dsp::AudioBuffer fullOut(2, static_cast<BufferSize>(outL.size()));
+    std::copy(outL.begin(), outL.end(), fullOut.channelData(0));
+    std::copy(outR.begin(), outR.end(), fullOut.channelData(1));
     return fullOut;
 }
 
-bool AudioGraph::renderOfflineToWav(const std::string& wavPath,
-                                    SamplePos startPos,
-                                    SamplePos totalFrames,
-                                    BufferSize blockSize,
-                                    SamplePos maxTailFrames) {
+SamplePos AudioGraph::renderOfflineToWavFrames(const std::string& wavPath,
+                                         SamplePos startPos,
+                                         SamplePos totalFrames,
+                                         BufferSize blockSize,
+                                         SamplePos maxTailFrames,
+                                         bool realTimeBounce) {
     core::WavWriter writer;
-    if (!writer.open(wavPath, static_cast<uint32_t>(sampleRate_), 2)) {
-        return false;
-    }
-
-    const auto fullOut = renderOfflineToBuffer(startPos, totalFrames, blockSize, maxTailFrames);
-    const SamplePos actualFrames = static_cast<SamplePos>(fullOut.maxFrames());
+    if (!writer.open(wavPath, static_cast<uint32_t>(sampleRate_), 2)) return -1;
     std::vector<float> interleaved(static_cast<size_t>(blockSize) * 2, 0.0f);
+    bool ok = true;
+    // Streaming: O(blockSize) RAM regardless of project length (HIGH-08).
+    const SamplePos frames = renderOfflineStreaming(
+        startPos, totalFrames, blockSize, maxTailFrames, realTimeBounce,
+        [&](const float* l, const float* r, BufferSize n) {
+            for (BufferSize i = 0; i < n; ++i) {
+                interleaved[static_cast<size_t>(i) * 2] = l[i];
+                interleaved[static_cast<size_t>(i) * 2 + 1] = r[i];
+            }
+            ok = writer.writeInterleavedFloat(interleaved.data(), n);
+            return ok;
+        });
+    if (!ok || !writer.close()) return -1;
+    return frames;
+}
 
-    SamplePos written = 0;
-    while (written < actualFrames) {
-        const BufferSize n = static_cast<BufferSize>(
-            std::min<SamplePos>(blockSize, actualFrames - written));
-        const float* l = fullOut.channelData(0) + written;
-        const float* r = fullOut.channelData(1) + written;
-        for (BufferSize i = 0; i < n; ++i) {
-            interleaved[static_cast<size_t>(i) * 2] = l[i];
-            interleaved[static_cast<size_t>(i) * 2 + 1] = r[i];
-        }
-        if (!writer.writeInterleavedFloat(interleaved.data(), n)) {
-            return false;
-        }
-        written += n;
-    }
-
-    return writer.close();
+bool AudioGraph::renderOfflineToWav(const std::string& wavPath, SamplePos startPos, SamplePos totalFrames,
+                                    BufferSize blockSize, SamplePos maxTailFrames) {
+    return renderOfflineToWavFrames(wavPath, startPos, totalFrames, blockSize, maxTailFrames, false) >= 0;
 }
 
 } // namespace atlas::graph

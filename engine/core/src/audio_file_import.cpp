@@ -95,4 +95,26 @@ bool importAudioFileAsClip(const std::string& path, SamplePos timelineStart, uin
     return true;
 }
 
+struct WavStreamReader::Impl {
+    drwav wav{};
+    bool open{false};
+};
+WavStreamReader::WavStreamReader() : impl_(new Impl) {}
+WavStreamReader::~WavStreamReader() {
+    if (impl_->open) drwav_uninit(&impl_->wav);
+    delete impl_;
+}
+bool WavStreamReader::open(const std::string& path) {
+    if (impl_->open) { drwav_uninit(&impl_->wav); impl_->open = false; }
+    impl_->open = drwav_init_file(&impl_->wav, path.c_str(), nullptr) != 0;
+    return impl_->open;
+}
+uint32_t WavStreamReader::sampleRate() const noexcept { return impl_->open ? impl_->wav.sampleRate : 0; }
+uint32_t WavStreamReader::channels() const noexcept { return impl_->open ? impl_->wav.channels : 0; }
+uint64_t WavStreamReader::totalFrames() const noexcept { return impl_->open ? impl_->wav.totalPCMFrameCount : 0; }
+size_t WavStreamReader::read(float* out, size_t frames) {
+    if (!impl_->open) return 0;
+    return static_cast<size_t>(drwav_read_pcm_frames_f32(&impl_->wav, frames, out));
+}
+
 } // namespace atlas::core

@@ -6,8 +6,8 @@ Build/test: `cmake -S . -B /tmp/b -G Ninja -DCMAKE_CXX_FLAGS="-fsanitize=address
 Forbidden: any legacy ATLAS engine reference. Single final installer `JMCStudioAtlas_NEXTGEN_Setup_x64.exe` only.
 
 ## Findings status (✔ fixed+tested, ◐ partial, ✘ pending)
-CRIT: 01✘ 02✘ 03✔(JSON v2 + legacy TSV reader; bit-exact reload test; autosave/recovery UI pending) 04✘ 05◐ 06✔ 07◐ 08✘ 09✘ 10✔
-HIGH: 01✘ 02✘ 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample; UI import button pending) 06✘ 07✘ 08✘ 09✘ 10✘
+CRIT: 01✘ 02✘ 03✔ 04✘ 05◐ 06✔ 07◐ 08✔(in-process libav MP4, tail preserved, test PASS; Windows HW encoders unverified) 09✘ 10✔
+HIGH: 01✘ 02✘ 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample; UI import button pending) 06✘ 07✘ 08✔(streaming WAV + realtime bounce flag) 09✘ 10✘
 MED: 01✔ 02✔ 03✘ 04✘ 05✘ 06◐   LOW: 01✘ 02✘ 03✘ 04✘
 
 ## Phases
@@ -29,3 +29,6 @@ Next: CRIT-03 JSON persistence (AudioClip.sourceOffsetFrames field added), then 
 ## Update (batch 3)
 CRIT-03 done: engine/project JSON v2 (third_party/nlohmann), controller save/load via off-RT graph build + adoptContentFrom, missingMedia/warnings report. test_full_project_persistence PASS (maxDiff=0). Reference session already contains 4 video clips.
 Next: CRIT-08 exporter (libavformat/libavcodec in-process), CRIT-02 persistent decoder, then CRIT-01/04.
+
+## Update (batch 4)
+CRIT-08/HIGH-08 done: engine/video/av_mp4_writer.* (libav C API, encoder chain nvenc>qsv>amf>mf>openh264>libx264(system only)>mpeg4, probed before use), exporter rewritten (no ffmpeg subprocess), AudioGraph::renderOfflineStreaming/renderOfflineToWavFrames. CTest 28/28 PASS (Linux). CMake: pkg-config FFmpeg on Linux, ATLAS_FFMPEG_DIR on Windows (CI yml still TODO). Next: CRIT-02 persistent decoder (libav), CRIT-01/04 capture+record, HIGH-01 GPU, CRIT-07 host, CRIT-09 UI, HIGH-02/06/07 audio backends, CI/installer.

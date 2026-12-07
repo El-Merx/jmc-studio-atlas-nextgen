@@ -27,7 +27,9 @@ struct UnifiedExportSettings {
     LayoutTemplate layout{LayoutTemplate::Grid_4};
     uint32_t fps{30}; // 30 or 60 FPS
     std::string preferredEncoder; // Empty = auto-detect HW (NVENC/QSV/AMF) + CPU fallback
-    std::string ffmpegExecutable{"ffmpeg"};
+    std::string ffmpegExecutable{"ffmpeg"}; // legacy, ignored (export is in-process via libav*)
+    uint32_t videoBitrate{16000000};        // 12-18 Mbps H.264 for 1080p
+    bool realTimeBounce{false};             // 1x real-time render for RT-only VST3 plugins
 };
 
 struct UnifiedExportResult {

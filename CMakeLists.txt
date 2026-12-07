@@ -141,7 +141,19 @@ add_library(atlas_video STATIC
     engine/video/src/video_capture_win32.cpp
     engine/video/src/video_file_decoder.cpp
     engine/video/src/unified_exporter.cpp
+    engine/video/src/av_mp4_writer.cpp
 )
+find_package(PkgConfig QUIET)
+if (PkgConfig_FOUND AND NOT WIN32)
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale)
+    target_link_libraries(atlas_video PUBLIC PkgConfig::FFMPEG)
+elseif (WIN32)
+    # BtbN FFmpeg LGPL *shared* package (include/ + lib/*.lib + bin/*.dll)
+    set(ATLAS_FFMPEG_DIR "$ENV{ATLAS_FFMPEG_DIR}" CACHE PATH "FFmpeg LGPL shared root")
+    target_include_directories(atlas_video PUBLIC "${ATLAS_FFMPEG_DIR}/include")
+    target_link_directories(atlas_video PUBLIC "${ATLAS_FFMPEG_DIR}/lib")
+    target_link_libraries(atlas_video PUBLIC avformat avcodec avutil swscale)
+endif()
 target_include_directories(atlas_video PUBLIC engine/video/include)
 target_link_libraries(atlas_video PUBLIC atlas_graph atlas_core atlas_dsp)
 if (WIN32)
@@ -293,6 +305,7 @@ if (ATLAS_BUILD_TESTS)
         test_unified_mp4_end_to_end
         test_mono_isolation_and_offline_block_restore
         test_bus_pdc_parallel_alignment
+        test_export_tail_fidelity_inprocess_mp4
         test_full_project_persistence
         test_count_in_monitoring_exact_transition
         test_limiter_true_lookahead

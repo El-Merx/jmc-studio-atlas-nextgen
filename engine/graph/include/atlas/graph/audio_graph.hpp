@@ -10,6 +10,7 @@
 #include "atlas/midi/midi_event.hpp"
 
 #include <atomic>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -224,7 +225,24 @@ public:
                                            BufferSize blockSize = 256,
                                            SamplePos maxTailFrames = 0);
 
-    /// Offline master render directly to a 32-bit float WAV file.
+    using OfflineSink = std::function<bool(const float* left, const float* right, BufferSize frames)>;
+
+    /// Core offline renderer: block-by-block through the EXACT RT processBlock path; `sink` receives each
+    /// rendered block (return false to abort). `realTimeBounce` paces at 1x wall-clock and keeps plugins
+    /// in live mode (for RT-only VST3 plugins). Returns frames rendered (including the effect tail).
+    SamplePos renderOfflineStreaming(SamplePos startPos, SamplePos totalFrames, BufferSize blockSize,
+                                     SamplePos maxTailFrames, bool realTimeBounce, const OfflineSink& sink);
+
+    /// Offline master render streamed to a 32-bit float WAV file (O(1) RAM).
+    /// Returns the number of frames written (>= 0) or -1 on failure.
+    SamplePos renderOfflineToWavFrames(const std::string& wavPath,
+                                       SamplePos startPos,
+                                       SamplePos totalFrames,
+                                       BufferSize blockSize = 256,
+                                       SamplePos maxTailFrames = 0,
+                                       bool realTimeBounce = false);
+
+    /// Convenience wrapper: true on success.
     bool renderOfflineToWav(const std::string& wavPath,
                             SamplePos startPos,
                             SamplePos totalFrames,

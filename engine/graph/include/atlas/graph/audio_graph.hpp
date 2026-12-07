@@ -190,6 +190,16 @@ public:
 
     void setBpm(double bpm) noexcept { bpm_.store(bpm > 10.0 ? bpm : 120.0, std::memory_order_release); }
     [[nodiscard]] double bpm() const noexcept { return bpm_.load(std::memory_order_acquire); }
+    void setTimeSignature(uint8_t num, uint8_t den) noexcept {
+        timeSigNum_.store(num > 0 ? num : 4, std::memory_order_release);
+        timeSigDen_.store(den > 0 ? den : 4, std::memory_order_release);
+    }
+    [[nodiscard]] uint8_t timeSigNumerator() const noexcept { return timeSigNum_.load(std::memory_order_acquire); }
+    [[nodiscard]] uint8_t timeSigDenominator() const noexcept { return timeSigDen_.load(std::memory_order_acquire); }
+    void setTransportActive(bool playing, bool recording = false) noexcept {
+        transportPlaying_.store(playing, std::memory_order_release);
+        transportRecording_.store(recording, std::memory_order_release);
+    }
 
     /// Section 4: Low-Latency Tracking mode vs High-Quality Mix mode.
     void setQualityMode(ProcessingQualityMode mode, uint32_t lowLatencyThresholdSamples = 144) noexcept;
@@ -273,6 +283,10 @@ private:
     AutomationLane masterVolumeAutomation_;
     std::atomic<float> masterGain_{1.0f};
     std::atomic<double> bpm_{120.0};
+    std::atomic<uint8_t> timeSigNum_{4};
+    std::atomic<uint8_t> timeSigDen_{4};
+    std::atomic<bool> transportPlaying_{true};
+    std::atomic<bool> transportRecording_{false};
     std::atomic<uint32_t> qualityMode_{static_cast<uint32_t>(ProcessingQualityMode::HighQualityMix)};
     std::atomic<uint32_t> lowLatencyThreshold_{144}; // 3.0 ms @ 48 kHz
     std::atomic<uint32_t> mutationDepth_{0};

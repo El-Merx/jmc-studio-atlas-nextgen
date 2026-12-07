@@ -247,12 +247,44 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
     constexpr float kPiOver4 = 0.7853981633974483f;
     constexpr float kSqrt2 = 1.4142135623730951f;
     const double currentBpm = bpm_.load(std::memory_order_acquire);
+    const uint8_t tsNum = timeSigNum_.load(std::memory_order_acquire);
+    const uint8_t tsDen = timeSigDen_.load(std::memory_order_acquire);
+    const bool monitorOnly = monitorOnly_.load(std::memory_order_acquire);
+
+    bool pdcDirty = false;
+    for (auto& t : tracks_) {
+        if (t.instrument && t.instrument->consumeLatencyChanged()) pdcDirty = true;
+        for (auto& p : t.inserts) if (p && p->consumeLatencyChanged()) pdcDirty = true;
+    }
+    for (auto& b : buses_) {
+        for (auto& p : b.inserts) if (p && p->consumeLatencyChanged()) pdcDirty = true;
+    }
+    for (auto& p : masterInserts_) {
+        if (p && p->consumeLatencyChanged()) pdcDirty = true;
+    }
+    if (pdcDirty) {
+        recalculatePdc();
+    }
+
+    dsp::TransportContext tctx;
+    tctx.sampleRate = sampleRate_ > 0.0 ? sampleRate_ : 48000.0;
+    tctx.projectTimeSamples = timelinePos;
+    tctx.tempoBpm = currentBpm;
+    tctx.timeSigNumerator = static_cast<int32_t>(tsNum > 0 ? tsNum : 4);
+    tctx.timeSigDenominator = static_cast<int32_t>(tsDen > 0 ? tsDen : 4);
+    const double sec = static_cast<double>(timelinePos) / tctx.sampleRate;
+    tctx.projectTimeQuarterNotes = sec * (currentBpm / 60.0);
+    const double qnPerBar = static_cast<double>(tctx.timeSigNumerator) * (4.0 / static_cast<double>(tctx.timeSigDenominator));
+    tctx.barPositionQuarterNotes = (qnPerBar > 0.0)
+        ? (std::floor(tctx.projectTimeQuarterNotes / qnPerBar) * qnPerBar)
+        : 0.0;
+    tctx.isPlaying = (!monitorOnly) && transportPlaying_.load(std::memory_order_acquire);
+    tctx.isRecording = (!monitorOnly) && transportRecording_.load(std::memory_order_acquire);
 
     for (auto& t : tracks_) {
         t.scratchBuffer.clear(numFrames);
 
         // 1) Mix non-destructive recorded audio clips at timelinePos
-        const bool monitorOnly = monitorOnly_.load(std::memory_order_acquire);
         for (const auto& clip : t.clips) {
             if (monitorOnly) break;
             const SamplePos clipLen = clip.lengthFrames();
@@ -306,12 +338,14 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
                 }
             }
             t.scratchMidi.sortBySampleOffset();
+            t.instrument->setTransportContext(tctx);
             t.instrument->processWithMidi(t.scratchBuffer, t.scratchMidi, numFrames);
         }
 
         // 4) Track insert FX chain
         for (auto& proc : t.inserts) {
             if (proc && !isTemporarilyBypassedForTracking(*proc)) {
+                proc->setTransportContext(tctx);
                 proc->process(t.scratchBuffer, numFrames);
             }
         }
@@ -384,6 +418,7 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
     for (auto& b : buses_) {
         for (auto& proc : b.inserts) {
             if (proc && !isTemporarilyBypassedForTracking(*proc)) {
+                proc->setTransportContext(tctx);
                 proc->process(b.scratchBuffer, numFrames);
             }
         }
@@ -409,6 +444,7 @@ void AudioGraph::processBlockInternal(SamplePos timelinePos,
     // 11) Master insert chain
     for (auto& proc : masterInserts_) {
         if (proc && !isTemporarilyBypassedForTracking(*proc)) {
+            proc->setTransportContext(tctx);
             proc->process(masterOut, numFrames);
         }
     }

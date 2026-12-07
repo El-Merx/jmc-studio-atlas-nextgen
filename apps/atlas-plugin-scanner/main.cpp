@@ -38,11 +38,18 @@ std::string tuidToHex(const Steinberg::TUID& uid) {
     return std::string(buf, 32);
 }
 using GetPluginFactoryFunc = Steinberg::IPluginFactory* (PLUGIN_API*)();
+#ifdef _WIN32
+using InitDllFunc = bool (*)();
+using ExitDllFunc = bool (*)();
+#else
+using ModuleEntryFunc = bool (*)(void*);
+using ModuleExitFunc = bool (*)();
+#endif
 } // namespace
 
 /// Isolated Out-of-Process VST3 Plugin Scanner.
-/// Probes a single .vst3 bundle in a child process so crashing/defective plugins
-/// never crash the main ATLAS host process.
+/// Calls InitDll/ModuleEntry per Steinberg VST3 spec before GetPluginFactory,
+/// and ExitDll/ModuleExit before unloading.
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "Usage: atlas_plugin_scanner <path_to_plugin.vst3>\n";
@@ -53,31 +60,51 @@ int main(int argc, char** argv) {
     const std::string binPath = atlas::vst3::Vst3PluginInstance::resolveModuleBinaryPath(bundlePath);
 
 #ifdef _WIN32
-    // Prevent Windows from showing blocking modal "Bad Image" / missing DLL dialogs on corrupt VST3 files
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     int wlen = MultiByteToWideChar(CP_UTF8, 0, binPath.c_str(), -1, nullptr, 0);
     std::wstring wpath(static_cast<size_t>(wlen > 0 ? wlen : 0), L'\0');
     if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, binPath.c_str(), -1, wpath.data(), wlen);
     HMODULE mod = LoadLibraryW(wpath.c_str());
     if (!mod) return 3;
+    if (auto initFn = reinterpret_cast<InitDllFunc>(GetProcAddress(mod, "InitDll"))) {
+        if (!initFn()) {
+            FreeLibrary(mod);
+            return 3;
+        }
+    }
     auto getFactory = reinterpret_cast<GetPluginFactoryFunc>(GetProcAddress(mod, "GetPluginFactory"));
+    auto unloadMod = [&]() {
+        if (auto exitFn = reinterpret_cast<ExitDllFunc>(GetProcAddress(mod, "ExitDll"))) {
+            exitFn();
+        }
+        FreeLibrary(mod);
+    };
 #else
     void* mod = dlopen(binPath.c_str(), RTLD_LAZY);
     if (!mod) return 3;
+    if (auto entryFn = reinterpret_cast<ModuleEntryFunc>(dlsym(mod, "ModuleEntry"))) {
+        if (!entryFn(mod)) {
+            dlclose(mod);
+            return 3;
+        }
+    }
     auto getFactory = reinterpret_cast<GetPluginFactoryFunc>(dlsym(mod, "GetPluginFactory"));
+    auto unloadMod = [&]() {
+        if (auto exitFn = reinterpret_cast<ModuleExitFunc>(dlsym(mod, "ModuleExit"))) {
+            exitFn();
+        }
+        dlclose(mod);
+    };
 #endif
 
     if (!getFactory) {
-#ifdef _WIN32
-        FreeLibrary(mod);
-#else
-        dlclose(mod);
-#endif
+        unloadMod();
         return 4;
     }
 
     Steinberg::IPluginFactory* factory = getFactory();
     if (!factory) {
+        unloadMod();
         return 5;
     }
 
@@ -111,11 +138,6 @@ int main(int argc, char** argv) {
 
     if (factory2) factory2->release();
     factory->release();
-
-#ifdef _WIN32
-    FreeLibrary(mod);
-#else
-    dlclose(mod);
-#endif
+    unloadMod();
     return emitted > 0 ? 0 : 6;
 }

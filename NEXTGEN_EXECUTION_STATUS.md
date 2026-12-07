@@ -6,7 +6,7 @@ Build/test: `cmake -S . -B /tmp/b -G Ninja -DCMAKE_CXX_FLAGS="-fsanitize=address
 Forbidden: any legacy ATLAS engine reference. Single final installer `JMCStudioAtlas_NEXTGEN_Setup_x64.exe` only.
 
 ## Findings status (✔ fixed+tested, ◐ partial, ✘ pending)
-CRIT: 01✔ 02✔ 03✔ 04✔(UI slot cam combo in Phase 5) 05◐ 06✔ 07◐ 08✔(in-process libav MP4, tail preserved, test PASS; Windows HW encoders unverified) 09✘ 10✔
+CRIT: 01✔ 02✔ 03✔ 04✔(UI slot cam combo in Phase 5) 05◐ 06✔ 07✔(host+scanner done; UI Vst3EditorDialog/VSTi btn in Phase 5) 08✔(in-process libav MP4, tail preserved, test PASS; Windows HW encoders unverified) 09✘ 10✔
 HIGH: 01✔(D3D11 HLSL + tiled CPU; Qt GPU viewport in Phase 5) 02✘ 03✔ 04✔ 05✔(WAV16/24/32,FLAC,MP3,resample; UI import button pending) 06✘ 07✘ 08✔(streaming WAV + realtime bounce flag) 09✘ 10✘
 MED: 01✔ 02✔ 03✔(engine+persist done; UI sliders in Phase 5) 04✘ 05◐(proxiesDir done; async UI workers in Phase 5) 06◐   LOW: 01◐ 02✔ 03✘ 04✘
 
@@ -46,3 +46,11 @@ CRIT-01/CRIT-04/MED-03/HIGH-01(engine)/LOW-02/LOW-01(partial):
 - `ResourceMonitor`: logical-core-normalized `% CPU`, DXGI VRAM, disk I/O MB/s, preview FPS, dropped video frames; proxies stored in `paths::proxiesDir()`.
 - `test_av_simultaneous_recording_and_transforms` + `test_video_compositor_and_sync` PASS under ASan+UBSan.
 Next exact action: Batch 7 — CRIT-07 complete commercial-grade VST3 host & scanner.
+
+## Update (batch 7)
+CRIT-07 (Phase 2 VST3 commercial host & scanner):
+- `atlas-plugin-scanner`: calls `InitDll()` / `ModuleEntry()` before `GetPluginFactory()` and `ExitDll()` / `ModuleExit()` on teardown; preserves pipe-delimited `subCategories` (`Fx|Mastering|Dynamics`).
+- `Vst3PluginInstance`: bidirectional `IConnectionPoint` + `IHostApplication::createInstance` (`IMessage` & `IAttributeList`) for dual-component plugins (Ozone architecture); `IComponentHandler` & `IComponentHandler2` (`performEdit` -> 256-slot lock-free `SpscRingBuffer`, `restartComponent(kLatencyChanged)` -> dynamic `AudioGraph::recalculatePdc()`); populated `Steinberg::Vst::ProcessContext` (tempo, time signature, musical bars/beats, sample clock, playing/recording flags); separate non-aliasing input/output audio buffers + silent sidechain/auxiliary bus provisioning; `IMidiMapping` translation of MIDI CC (CC64 Sustain, etc.) & Pitch Bend to sample-accurate automation; `IPlugFrame` resize support.
+- `AtlasRefPlugins.vst3`: added dual-component `AtlasRefDualMasteringPro` + `IMidiMapping` on `AtlasRefSynth` + `gModuleInitialized` enforcement.
+- `test_vst3_host_and_scanner` & `test_rt_zero_alloc` PASS (0 RT allocations, maxDiff=0).
+Next exact action: Batch 8 — HIGH-02 WASAPI Exclusive/Shared, HIGH-06/LOW-03 ASIO reset/formats/safe enum, HIGH-07 physical output pair routing 1..12, physical MIDI input backend, MED-02 atomic biquads, MED-04 shared TempoMap/SMF, CRIT-05 RT mutation safety.

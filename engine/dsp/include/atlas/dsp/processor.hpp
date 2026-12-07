@@ -13,6 +13,19 @@
 
 namespace atlas::dsp {
 
+/// Musical & sample transport context delivered per audio block to tempo-aware processors and VST3 plugins.
+struct TransportContext {
+    double sampleRate{48000.0};
+    SamplePos projectTimeSamples{0};
+    double projectTimeQuarterNotes{0.0};
+    double barPositionQuarterNotes{0.0};
+    double tempoBpm{120.0};
+    int32_t timeSigNumerator{4};
+    int32_t timeSigDenominator{4};
+    bool isPlaying{false};
+    bool isRecording{false};
+};
+
 /// Base interface for all native DSP effects, virtual instruments, and VST3 wrappers.
 class IAudioProcessor {
 public:
@@ -22,10 +35,13 @@ public:
     virtual void prepare(SampleRate sampleRate, BufferSize maxBlockSize, ChannelCount channels) = 0;
     virtual void reset() noexcept = 0;
     [[nodiscard]] virtual uint32_t getLatencySamples() const noexcept { return 0; }
+    /// Returns true once if the processor dynamically changed its reported latency (e.g. VST3 kLatencyChanged).
+    [[nodiscard]] virtual bool consumeLatencyChanged() noexcept { return false; }
 
     [[nodiscard]] virtual bool acceptsMidi() const noexcept { return false; }
     [[nodiscard]] virtual bool isInstrument() const noexcept { return false; }
     virtual void setProcessingMode(bool /*offline*/) noexcept {}
+    virtual void setTransportContext(const TransportContext& /*ctx*/) noexcept {}
 
     void setBypassed(bool bypassed) noexcept { bypassed_.store(bypassed, std::memory_order_release); }
     [[nodiscard]] bool isBypassed() const noexcept { return bypassed_.load(std::memory_order_acquire); }

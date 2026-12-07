@@ -82,6 +82,12 @@ public:
         return toRead;
     }
 
+    /// Single-element convenience push (RT-safe, lock-free).
+    bool push(const T& item) noexcept { return push(&item, 1) == 1; }
+
+    /// Single-element convenience pop (RT-safe, lock-free).
+    bool pop(T& dest) noexcept { return pop(&dest, 1) == 1; }
+
     void reset() noexcept {
         readIndex_.store(0, std::memory_order_release);
         writeIndex_.store(0, std::memory_order_release);
